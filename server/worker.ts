@@ -1,0 +1,930 @@
+// The plugin host bundles TypeScript, not Python files. Only this fixed program goes on
+// the command line; text is always passed as JSON on stdin, never as executable input.
+export const worker = String.raw`
+import asyncio, base64, io, json, os, re, sys, threading, time, wave
+from pathlib import Path
+
+try:
+    import aiohttp
+    import edge_tts
+except Exception:
+    aiohttp = None
+    edge_tts = None
+
+# Pre-import native extension DLLs on the main thread before any worker threads start;
+# lazy-importing numpy/OpenBLAS inside asyncio.to_thread can deadlock Windows DllMain.
+try:
+    import numpy as np
+except Exception:
+    np = None
+
+try:
+    import sherpa_onnx as so
+except Exception:
+    so = None
+
+root = Path(sys.argv[1])
+local_melo_engine = None
+local_kokoro_engine = None
+local_lock = threading.Lock()
+write_lock = threading.Lock()
+edge_connector = None
+google_session = None
+gemini_sem = None
+
+runtime_config = {
+    "googleCloudApiKey": "",
+    "geminiApiKey": "",
+    "geminiModel": "gemini-3.8-flash-tts",
+}
+
+GOOGLE_VOICES = {
+    "aoede": "Aoede",
+    "sulafat": "Sulafat",
+    "leda": "Leda",
+    "umbriel": "Umbriel",
+}
+GOOGLE_EDGE_FALLBACK = {
+    "aoede": "ava",
+    "sulafat": "emma",
+    "leda": "emma",
+    "umbriel": "andrew",
+}
+GEMINI_MODEL_POOL = [
+    "gemini-3.8-flash-tts",
+    "gemini-3.8-flash-lite-tts",
+    "gemini-3.1-flash-tts-preview",
+    "gemini-2.5-flash-preview-tts",
+    "gemini-2.5-pro-preview-tts",
+]
+
+# Track per-model 429 cooldown timestamps (persisted beside progress.json so restarts don't re-hit dead models).
+cooldown_file = root.parent.parent / "read-aloud" / "cooldowns.json"
+model_cooldowns: dict[str, float] = {}
+
+def _load_cooldowns():
+    try:
+        if cooldown_file.is_file():
+            raw = json.loads(cooldown_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                now = time.time()
+                for k, v in raw.items():
+                    if isinstance(k, str) and isinstance(v, (int, float)) and v > now:
+                        model_cooldowns[k] = float(v)
+    except Exception:
+        pass
+
+def _save_cooldowns():
+    try:
+        now = time.time()
+        live = {k: v for k, v in model_cooldowns.items() if v > now}
+        cooldown_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cooldown_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(live), encoding="utf-8")
+        tmp.replace(cooldown_file)
+    except Exception:
+        pass
+
+def is_model_cooling_down(key: str) -> bool:
+    until = model_cooldowns.get(key, 0.0)
+    if until > time.time():
+        return True
+    model_cooldowns.pop(key, None)
+    return False
+
+def parse_retry_delay_seconds(body: str) -> float:
+    m = re.search(r'"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"', body)
+    if m:
+        return max(30.0, min(86400.0, float(m.group(1))))
+    if "PerDay" in body or "per day" in body.lower():
+        return 3600.0
+    if "PerMinute" in body or "per minute" in body.lower():
+        return 62.0
+    return 180.0
+
+def mark_model_cooldown(key: str, seconds: float):
+    model_cooldowns[key] = time.time() + max(15.0, min(86400.0, float(seconds)))
+    _save_cooldowns()
+
+_load_cooldowns()
+
+# Native zh-CN neural voices synthesize Chinese-dominant text fast and naturally;
+# English-dominant text uses Microsoft's Conversation/Copilot-generation en-US neural
+# voices (Ava, Andrew, Emma, Brian) for warm, expressive native American intonation,
+# with MultilingualNeural used only when an English-dominant passage embeds Chinese.
+EDGE_VOICES_ZH = {
+    "ava": "zh-CN-XiaoxiaoNeural",
+    "andrew": "zh-CN-YunxiNeural",
+    "emma": "zh-CN-XiaoyiNeural",
+    "brian": "zh-CN-YunjianNeural",
+}
+EDGE_VOICES_EN = {
+    "ava": "en-US-AvaNeural",
+    "andrew": "en-US-AndrewNeural",
+    "emma": "en-US-EmmaNeural",
+    "brian": "en-US-BrianNeural",
+}
+EDGE_VOICES_EN_MULTI = {
+    "ava": "en-US-AvaMultilingualNeural",
+    "andrew": "en-US-AndrewMultilingualNeural",
+    "emma": "en-US-EmmaMultilingualNeural",
+    "brian": "en-US-BrianMultilingualNeural",
+}
+EDGE_VOICES = EDGE_VOICES_ZH
+
+ABBREV_END_RE = re.compile(
+    r"(?:\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|Inc|Ltd|Corp|Co|No|Fig|Vol|Dept|Est|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)"
+    r"|(?:[A-Za-z]\.){2,}|(?:e\.g|i\.e|a\.m|p\.m|U\.S|U\.K|U\.N|Ph\.D))\.$",
+    re.I,
+)
+
+def classify_language(text: str) -> str:
+    cjk = len(re.findall(r"[\u3400-\u9fff]", text))
+    if cjk == 0:
+        return "en"
+    latin = len(re.findall(r"[A-Za-z]", text))
+    if latin >= 20 and latin >= cjk * 5:
+        return "en_mixed"
+    return "zh"
+
+def resolve_edge_voices(voice_id: str, text: str, doc_lang: str | None = None) -> tuple[str, str | None]:
+    if doc_lang == "zh":
+        return (EDGE_VOICES_ZH[voice_id], None)
+    lang = classify_language(text)
+    if doc_lang == "en" and lang == "zh":
+        return (EDGE_VOICES_EN_MULTI[voice_id], EDGE_VOICES_EN[voice_id])
+    if lang == "en":
+        return (EDGE_VOICES_EN[voice_id], None)
+    if lang == "en_mixed":
+        return (EDGE_VOICES_EN_MULTI[voice_id], EDGE_VOICES_EN[voice_id])
+    return (EDGE_VOICES_ZH[voice_id], None)
+
+def resolve_edge_voice(voice_id: str, text: str) -> str:
+    return resolve_edge_voices(voice_id, text)[0]
+
+def prepare_speech_text(text: str, lang: str) -> str:
+    s = text.strip()
+    if lang == "zh":
+        return s
+    # Keep conversational dash pauses natural instead of abrupt or read as "minus".
+    s = re.sub(r"\s*(?:--|—|–)\s*", " — ", s)
+    # Speak comparison operators naturally without duplicating "under/over".
+    s = re.sub(r"\b(under|below|less than)\s*<\s*(?=\d)", r"\1 ", s, flags=re.I)
+    s = re.sub(r"\b(over|above|more than|greater than)\s*>\s*(?=\d)", r"\1 ", s, flags=re.I)
+    s = re.sub(r"(?<![A-Za-z0-9])<=\s*(?=\d)", "at most ", s)
+    s = re.sub(r"(?<![A-Za-z0-9])>=\s*(?=\d)", "at least ", s)
+    s = re.sub(r"(?<![A-Za-z0-9])<\s*(?=\d)", "less than ", s)
+    s = re.sub(r"(?<![A-Za-z0-9])>\s*(?=\d)", "more than ", s)
+    s = re.sub(r"±\s*(?=\d)", "plus or minus ", s)
+    s = re.sub(r"(\d+(?:\.\d+)?)\s*×", r"\1x", s)
+    s = re.sub(r"\breq/s\b", "requests per second", s, flags=re.I)
+    return re.sub(r"\s+", " ", s).strip()
+
+RATE_MAP = {
+    0.8: "-20%",
+    1: "+0%",
+    1.0: "+0%",
+    1.25: "+25%",
+    1.5: "+50%",
+    2: "+100%",
+    2.0: "+100%",
+    2.5: "+100%",
+    3: "+100%",
+    3.0: "+100%",
+}
+
+BITRATES_V1_L3 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0]
+BITRATES_V2_L3 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0]
+SR_MAP = {
+    3: [44100, 48000, 32000],
+    2: [22050, 24000, 16000],
+    0: [11025, 12000, 8000],
+}
+
+def mp3_duration_seconds(buf: bytes) -> float:
+    total = 0.0
+    i = 0
+    n = len(buf)
+    while i + 4 <= n:
+        if buf[i] == 0xFF and (buf[i + 1] & 0xE0) == 0xE0:
+            ver = (buf[i + 1] >> 3) & 0x03
+            layer = (buf[i + 1] >> 1) & 0x03
+            br_idx = (buf[i + 2] >> 4) & 0x0F
+            sr_idx = (buf[i + 2] >> 2) & 0x03
+            pad = (buf[i + 2] >> 1) & 0x01
+            if ver in SR_MAP and layer == 1 and 0 < br_idx < 15 and sr_idx < 3:
+                sr = SR_MAP[ver][sr_idx]
+                br = (BITRATES_V1_L3[br_idx] if ver == 3 else BITRATES_V2_L3[br_idx]) * 1000
+                samples = 1152 if ver == 3 else 576
+                fsize = (samples // 8) * br // sr + pad
+                if fsize > 4 and i + fsize <= n:
+                    total += samples / sr
+                    i += fsize
+                    continue
+        i += 1
+    return total
+
+def split_mobile_phrases(text: str) -> list[str]:
+    """Split text at natural clause punctuation for glitch-free mobile pause responsiveness."""
+    cjk_count = len(re.findall(r"[\u3400-\u9fff]", text))
+    limit = 36 if cjk_count >= len(text) * 0.25 else 140
+    min_buf = 12 if limit == 36 else 40
+    if len(text) <= limit:
+        return [text]
+    raw_parts = [p for p in re.findall(r"[^\n]*?(?:[。！？!?；;，,、：:]|\.(?=\s|$))|[^\n]+$", text) if p]
+    phrases: list[str] = []
+    buf = ""
+    for piece in raw_parts:
+        if not piece:
+            continue
+        if (
+            buf
+            and len(buf) + len(piece) > limit
+            and len(buf) >= min_buf
+            and not ABBREV_END_RE.search(buf.strip())
+        ):
+            phrases.append(buf.strip())
+            buf = piece
+        else:
+            buf += piece
+    if buf.strip():
+        if phrases and len(buf.strip()) < 8:
+            sep = " " if re.search(r"[A-Za-z0-9]$", phrases[-1]) and re.search(r"^[A-Za-z0-9]", buf.strip()) else ""
+            phrases[-1] += sep + buf.strip()
+        else:
+            phrases.append(buf.strip())
+    return [p for p in phrases if re.search(r"[A-Za-z0-9\u3400-\u9fff]", p)] or [text]
+
+def get_edge_connector():
+    global edge_connector
+    if edge_connector is None and aiohttp is not None:
+        edge_connector = aiohttp.TCPConnector(limit=16, keepalive_timeout=180, ttl_dns_cache=300)
+    return edge_connector
+
+async def get_google_session():
+    global google_session
+    if google_session is None or google_session.closed:
+        if aiohttp is None:
+            raise RuntimeError("aiohttp is required for Google HD voices.")
+        conn = aiohttp.TCPConnector(limit=12, keepalive_timeout=180, ttl_dns_cache=300)
+        google_session = aiohttp.ClientSession(connector=conn)
+    return google_session
+
+def wav_from_pcm_or_wav(raw: bytes, mime_type: str) -> tuple[bytes, float]:
+    """Ensure audio bytes are a valid RIFF WAV and compute exact duration."""
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WAVE":
+        with wave.open(io.BytesIO(raw), "rb") as w:
+            dur = w.getnframes() / float(w.getframerate() or 24000)
+        return raw, dur
+    # Raw signed 16-bit little-endian PCM (audio/L16;codec=pcm;rate=24000)
+    m = re.search(r"rate=(\d+)", mime_type or "", re.I)
+    rate = int(m.group(1)) if m else 24000
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+        w.writeframes(raw)
+    dur = (len(raw) / 2.0) / float(rate)
+    return buf.getvalue(), dur
+
+async def _google_cloud_gemini_one_clip(text: str, voice_label: str, lang: str, api_key: str) -> dict:
+    session = await get_google_session()
+    locale = "cmn-CN" if lang == "zh" else "en-US"
+    prompt = (
+        "用自然、温柔、放松的真人聊天语气朗读，像面对面分享一样自然停顿。"
+        if lang == "zh"
+        else "Speak in a warm, natural, breezy podcast narrator tone with effortless human pacing."
+    )
+    payload = {
+        "input": {"text": text, "prompt": prompt},
+        "voice": {
+            "languageCode": locale,
+            "name": voice_label,
+            "modelName": "gemini-2.5-flash-tts",
+        },
+        "audioConfig": {"audioEncoding": "LINEAR16", "sampleRateHertz": 24000},
+    }
+    url = "https://texttospeech.googleapis.com/v1/text:synthesize"
+    headers = {"Content-Type": "application/json", "X-Goog-Api-Key": api_key}
+    async with session.post(url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+        body = await resp.text()
+        if resp.status != 200:
+            detail = body[:240]
+            try:
+                err_obj = json.loads(body)
+                detail = err_obj.get("error", {}).get("message", detail)
+            except Exception:
+                pass
+            raise RuntimeError(f"Google Cloud Gemini TTS HTTP {resp.status}: {detail}")
+        data = json.loads(body)
+        b64 = data.get("audioContent")
+        if not b64:
+            raise ValueError("empty_google_cloud_gemini_audio")
+        raw = base64.b64decode(b64)
+        wav_bytes, dur = wav_from_pcm_or_wav(raw, "audio/L16;codec=pcm;rate=24000")
+        if dur <= 0.05:
+            raise ValueError("invalid_google_cloud_gemini_wav")
+        return {
+            "base64": base64.b64encode(wav_bytes).decode("ascii"),
+            "seconds": round(dur, 4),
+            "mimeType": "audio/wav",
+            "provider": f"Google Cloud Gemini 2.5 Flash TTS ({voice_label})",
+        }
+
+async def render_google_cloud_gemini(req: dict, api_key: str) -> list[dict]:
+    raw_text = req["text"].strip()
+    lang = classify_language(raw_text)
+    text = prepare_speech_text(raw_text, lang)
+    voice_label = GOOGLE_VOICES[req["voice"]]
+    if req.get("shortClips"):
+        phrases = split_mobile_phrases(text)
+        if len(phrases) > 1:
+            return list(await asyncio.gather(*(_google_cloud_gemini_one_clip(p, voice_label, lang, api_key) for p in phrases)))
+    return [await _google_cloud_gemini_one_clip(text, voice_label, lang, api_key)]
+
+async def _google_cloud_one_clip(text: str, voice_label: str, lang: str, speed: float, api_key: str) -> dict:
+    session = await get_google_session()
+    locale = "cmn-CN" if lang == "zh" else "en-US"
+    voice_name = f"{locale}-Chirp3-HD-{voice_label}"
+    rate = max(0.25, min(2.0, float(speed)))
+    payload = {
+        "input": {"text": text},
+        "voice": {"languageCode": locale, "name": voice_name},
+        "audioConfig": {"audioEncoding": "LINEAR16", "sampleRateHertz": 24000, "speakingRate": rate},
+    }
+    url = "https://texttospeech.googleapis.com/v1/text:synthesize"
+    headers = {"Content-Type": "application/json", "X-Goog-Api-Key": api_key}
+    async with session.post(url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=18)) as resp:
+        body = await resp.text()
+        if resp.status != 200:
+            detail = body[:240]
+            try:
+                err_obj = json.loads(body)
+                detail = err_obj.get("error", {}).get("message", detail)
+            except Exception:
+                pass
+            raise RuntimeError(f"Google Cloud TTS HTTP {resp.status}: {detail}")
+        data = json.loads(body)
+        b64 = data.get("audioContent")
+        if not b64:
+            raise ValueError("empty_google_cloud_audio")
+        raw = base64.b64decode(b64)
+        wav_bytes, dur = wav_from_pcm_or_wav(raw, "audio/L16;codec=pcm;rate=24000")
+        if dur <= 0.05:
+            raise ValueError("invalid_google_cloud_wav")
+        return {
+            "base64": base64.b64encode(wav_bytes).decode("ascii"),
+            "seconds": round(dur, 4),
+            "mimeType": "audio/wav",
+            "provider": f"Google Cloud Chirp 3: HD ({voice_name})",
+        }
+
+async def render_google_cloud(req: dict, api_key: str) -> list[dict]:
+    raw_text = req["text"].strip()
+    lang = classify_language(raw_text)
+    text = prepare_speech_text(raw_text, lang)
+    voice_label = GOOGLE_VOICES[req["voice"]]
+    speed = float(req.get("speed", 1.0))
+    if req.get("shortClips"):
+        phrases = split_mobile_phrases(text)
+        if len(phrases) > 1:
+            return list(await asyncio.gather(*(_google_cloud_one_clip(p, voice_label, lang, speed, api_key) for p in phrases)))
+    return [await _google_cloud_one_clip(text, voice_label, lang, speed, api_key)]
+
+def get_gemini_sem():
+    global gemini_sem
+    if gemini_sem is None:
+        gemini_sem = asyncio.Semaphore(3)
+    return gemini_sem
+
+async def _gemini_call_model(text: str, voice_label: str, model: str, api_key: str, vertex: bool = False) -> dict:
+    session = await get_google_session()
+    safe_model = re.sub(r"[^A-Za-z0-9._-]", "", model or "gemini-3.8-flash-tts")
+    url = (
+        f"https://aiplatform.googleapis.com/v1/publishers/google/models/{safe_model}:generateContent"
+        if vertex
+        else f"https://generativelanguage.googleapis.com/v1beta/models/{safe_model}:generateContent"
+    )
+    headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
+    part_obj: dict = {"text": text}
+    if safe_model.startswith("gemini-3.8"):
+        part_obj["speech_metadata"] = {"style": "warm, natural, pleasant narration"}
+    elif safe_model.startswith("gemini-2.5"):
+        # gemini-2.5-*-tts requires a short instruction cue so it never returns HTTP 400 text-generation error.
+        part_obj = {"text": f"Read aloud naturally: {text}"}
+    payload = {
+        "contents": [{
+            "role": "user",
+            "parts": [part_obj],
+        }],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {
+                "voiceConfig": {
+                    "prebuiltVoiceConfig": {"voiceName": voice_label},
+                }
+            },
+        },
+    }
+    async with get_gemini_sem():
+        async with session.post(url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=22)) as resp:
+            body = await resp.text()
+            if resp.status != 200:
+                detail = body[:240]
+                try:
+                    err_obj = json.loads(body)
+                    detail = err_obj.get("error", {}).get("message", detail)
+                except Exception:
+                    pass
+                err = RuntimeError(f"Gemini TTS HTTP {resp.status} ({safe_model}): {detail}")
+                err.http_status = resp.status  # type: ignore[attr-defined]
+                err.raw_body = body  # type: ignore[attr-defined]
+                raise err
+            data = json.loads(body)
+            parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+            inline = None
+            for p in parts:
+                if isinstance(p, dict) and "inlineData" in p:
+                    inline = p["inlineData"]
+                    break
+            if not inline or not inline.get("data"):
+                raise ValueError("empty_gemini_audio")
+            raw = base64.b64decode(inline["data"])
+            wav_bytes, dur = wav_from_pcm_or_wav(raw, inline.get("mimeType", ""))
+            if dur <= 0.05:
+                raise ValueError("invalid_gemini_wav")
+            tag = "Vertex Gemini TTS" if vertex else "Gemini TTS"
+            return {
+                "base64": base64.b64encode(wav_bytes).decode("ascii"),
+                "seconds": round(dur, 4),
+                "mimeType": "audio/wav",
+                "provider": f"{tag} ({safe_model} / {voice_label})",
+                "model": safe_model,
+            }
+
+async def _gemini_one_clip(text: str, voice_label: str, model: str, api_key: str, vertex: bool = False) -> dict:
+    preferred = model or "gemini-3.8-flash-tts"
+    key_prefix = f"{'vx' if vertex else 'ai'}:{api_key[-6:]}"
+    order = [preferred] + [m for m in GEMINI_MODEL_POOL if m != preferred]
+    # Skip models known to be in 429 cooldown so startup is instant instead of burning 600ms+ per dead model.
+    candidates = [m for m in order if not is_model_cooling_down(f"{key_prefix}:{m}")]
+    if not candidates:
+        raise RuntimeError("Gemini TTS HTTP 429: All free-tier models are currently in quota cooldown.")
+    last_err = None
+    for idx, candidate in enumerate(candidates):
+        try:
+            return await _gemini_call_model(text, voice_label, candidate, api_key, vertex=vertex)
+        except Exception as exc:
+            last_err = exc
+            status = getattr(exc, "http_status", None)
+            if status == 429:
+                delay = parse_retry_delay_seconds(getattr(exc, "raw_body", str(exc)))
+                mark_model_cooldown(f"{key_prefix}:{candidate}", delay)
+            # Cascade across remaining live Gemini TTS models on rate limits (429) or transient 5xx/404 issues.
+            if status in (429, 500, 503, 404) and idx + 1 < len(candidates):
+                continue
+            raise
+    raise last_err if last_err else RuntimeError("Gemini TTS failed.")
+
+async def render_gemini(req: dict, api_key: str, model: str, vertex: bool = False) -> list[dict]:
+    raw_text = req["text"].strip()
+    lang = req.get("docLang") or classify_language(raw_text)
+    text = prepare_speech_text(raw_text, lang)
+    voice_label = GOOGLE_VOICES[req["voice"]]
+    chosen_model = req.get("preferredModel") or model
+    if req.get("shortClips"):
+        phrases = split_mobile_phrases(text)
+        if len(phrases) > 1:
+            out = []
+            for p in phrases:
+                clip = await _gemini_one_clip(p, voice_label, chosen_model, api_key, vertex=vertex)
+                chosen_model = clip.get("model") or chosen_model
+                out.append(clip)
+            return out
+    return [await _gemini_one_clip(text, voice_label, chosen_model, api_key, vertex=vertex)]
+
+async def _edge_stream_once(text: str, voice_name: str, rate_str: str, connector) -> dict:
+    comm = edge_tts.Communicate(
+        text, voice=voice_name, rate=rate_str, connector=connector
+    )
+    chunks = []
+    async for msg in comm.stream():
+        if msg["type"] == "audio":
+            chunks.append(msg["data"])
+    raw = b"".join(chunks)
+    dur = mp3_duration_seconds(raw)
+    if not raw or dur <= 0.05:
+        raise ValueError("empty_edge_audio")
+    return {
+        "base64": base64.b64encode(raw).decode("ascii"),
+        "seconds": round(dur, 4),
+        "mimeType": "audio/mpeg",
+    }
+
+async def edge_one_clip(text: str, voice_name: str, rate_str: str) -> dict:
+    """Synthesize one clip with hedged fast-retry at 2.4s to escape occasional Edge backend stalls."""
+    t1 = asyncio.create_task(_edge_stream_once(text, voice_name, rate_str, get_edge_connector()))
+    done, _ = await asyncio.wait({t1}, timeout=2.4)
+    if done:
+        try:
+            return t1.result()
+        except Exception:
+            pass
+    hedge_conn = aiohttp.TCPConnector(limit=2, force_close=True) if aiohttp is not None else None
+    t2 = asyncio.create_task(_edge_stream_once(text, voice_name, rate_str, hedge_conn))
+    pending = {t for t in (t1, t2) if not t.done()}
+    last_err = None
+    try:
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                if t.cancelled():
+                    continue
+                exc = t.exception()
+                if exc is None:
+                    for other in pending:
+                        other.cancel()
+                    return t.result()
+                last_err = exc
+        if not t1.cancelled() and t1.done() and t1.exception() is None:
+            return t1.result()
+        raise RuntimeError(f"edge_tts_failed: {last_err}")
+    finally:
+        for other in (t1, t2):
+            if not other.done():
+                other.cancel()
+        if hedge_conn is not None:
+            try:
+                await hedge_conn.close()
+            except Exception:
+                pass
+
+async def _render_edge_with_voice(text: str, voice_name: str, rate_str: str, short_clips: bool) -> list[dict]:
+    if short_clips:
+        phrases = split_mobile_phrases(text)
+        if len(phrases) > 1:
+            return list(await asyncio.gather(*(edge_one_clip(p, voice_name, rate_str) for p in phrases)))
+    return [await edge_one_clip(text, voice_name, rate_str)]
+
+async def render_edge(req: dict) -> list[dict]:
+    if edge_tts is None:
+        raise RuntimeError("edge_tts_missing")
+    raw_text = req["text"].strip()
+    doc_lang = req.get("docLang")
+    lang = doc_lang or classify_language(raw_text)
+    text = prepare_speech_text(raw_text, lang)
+    primary_voice, fallback_voice = resolve_edge_voices(req["voice"], raw_text, doc_lang)
+    rate_str = RATE_MAP.get(req["speed"], "+0%")
+    short_clips = bool(req.get("shortClips"))
+    if fallback_voice is not None:
+        try:
+            return await asyncio.wait_for(
+                _render_edge_with_voice(text, primary_voice, rate_str, short_clips),
+                timeout=6.0,
+            )
+        except Exception:
+            return await _render_edge_with_voice(text, fallback_voice, rate_str, short_clips)
+    return await _render_edge_with_voice(text, primary_voice, rate_str, short_clips)
+
+ONES = [
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+    "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+    "seventeen", "eighteen", "nineteen",
+]
+TENS = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
+
+def _int_to_words(n: int) -> str:
+    if n < 0:
+        return "minus " + _int_to_words(-n)
+    if n < 20:
+        return ONES[n]
+    if n < 100:
+        t, r = divmod(n, 10)
+        return TENS[t] + (f" {ONES[r]}" if r else "")
+    if n < 1000:
+        h, r = divmod(n, 100)
+        return f"{ONES[h]} hundred" + (f" {_int_to_words(r)}" if r else "")
+    for scale, name in ((1_000_000_000, "billion"), (1_000_000, "million"), (1000, "thousand")):
+        if n >= scale:
+            q, r = divmod(n, scale)
+            return f"{_int_to_words(q)} {name}" + (f" {_int_to_words(r)}" if r else "")
+    return " ".join(ONES[int(d)] for d in str(n))
+
+def _num_str_to_words(raw: str) -> str:
+    clean = raw.replace(",", "")
+    if "." in clean:
+        left, right = clean.split(".", 1)
+        left_w = _int_to_words(int(left)) if left else "zero"
+        right_w = " ".join(ONES[int(d)] for d in right if d.isdigit())
+        return f"{left_w} point {right_w}" if right_w else left_w
+    val = int(clean)
+    if 1900 <= val <= 2099 and len(clean) == 4:
+        hi, lo = divmod(val, 100)
+        if lo == 0:
+            return f"{_int_to_words(hi)} hundred"
+        if lo < 10:
+            return f"{_int_to_words(hi)} oh {ONES[lo]}"
+        return f"{_int_to_words(hi)} {_int_to_words(lo)}"
+    return _int_to_words(val)
+
+KOKORO_ABBREV = [
+    (re.compile(r"\bDr\."), "Doctor"),
+    (re.compile(r"\bMr\."), "Mister"),
+    (re.compile(r"\bMrs\."), "Missus"),
+    (re.compile(r"\bMs\."), "Miz"),
+    (re.compile(r"\bProf\."), "Professor"),
+    (re.compile(r"\bU\.S\."), "u s"),
+    (re.compile(r"\bU\.K\."), "u k"),
+    (re.compile(r"\be\.g\.", re.I), "for example"),
+    (re.compile(r"\bi\.e\.", re.I), "that is"),
+    (re.compile(r"\betc\.", re.I), "et cetera"),
+    (re.compile(r"\bvs\.", re.I), "versus"),
+]
+COMMON_CAPS_WORDS = {"THE", "AND", "FOR", "NOT", "YES", "ALL", "NEW", "PRO", "MAX", "MIN", "ONE", "TWO", "OUT", "NOW", "HOW", "WHY", "ARE", "BUT", "CAN", "YOU"}
+
+def normalize_english_for_kokoro(text: str) -> str:
+    s = prepare_speech_text(text, "en")
+    s = s.replace("’", "'").replace("“", '"').replace("”", '"')
+    for pat, repl in KOKORO_ABBREV:
+        s = pat.sub(repl, s)
+    s = re.sub(r"\$(\d[\d,]*(?:\.\d+)?)\s*(billion|million|thousand)\b", lambda m: f"{_num_str_to_words(m.group(1))} {m.group(2)} dollars", s, flags=re.I)
+    s = re.sub(r"\$(\d[\d,]*(?:\.\d+)?)", lambda m: f"{_num_str_to_words(m.group(1))} dollars", s)
+    s = re.sub(r"(\d[\d,]*(?:\.\d+)?)\s*%", lambda m: f"{_num_str_to_words(m.group(1))} percent", s)
+    s = re.sub(r"(\d[\d,]*(?:\.\d+)?)\s*(?:x\b|×)", lambda m: f"{_num_str_to_words(m.group(1))} x", s, flags=re.I)
+    s = re.sub(r"(\d[\d,]*(?:\.\d+)?)\s*ms\b", lambda m: f"{_num_str_to_words(m.group(1))} milliseconds", s)
+    s = re.sub(r"\b\d[\d,]*(?:\.\d+)?\b", lambda m: _num_str_to_words(m.group(0)), s)
+    s = re.sub(r"\b([A-Z]{2,5})\b", lambda m: m.group(1).lower() if m.group(1) in COMMON_CAPS_WORDS else " ".join(m.group(1).lower()), s)
+    return re.sub(r"\s+", " ", s).strip()
+
+def get_kokoro_en_engine():
+    global local_kokoro_engine
+    if local_kokoro_engine is not None:
+        return local_kokoro_engine
+    if so is None:
+        return None
+    folder = root / "kokoro-int8-multi-lang-v1_1"
+    required = ("model.int8.onnx", "voices.bin", "tokens.txt", "lexicon-us-en.txt")
+    if not all((folder / f).is_file() for f in required):
+        return None
+    settings = so.OfflineTtsConfig(
+        model=so.OfflineTtsModelConfig(
+            kokoro=so.OfflineTtsKokoroModelConfig(
+                model=str(folder / "model.int8.onnx"),
+                voices=str(folder / "voices.bin"),
+                tokens=str(folder / "tokens.txt"),
+                lexicon=str(folder / "lexicon-us-en.txt"),
+            ),
+            num_threads=min(6, os.cpu_count() or 2),
+            provider="cpu",
+        ),
+    )
+    if not settings.validate():
+        return None
+    local_kokoro_engine = so.OfflineTts(settings)
+    return local_kokoro_engine
+
+def get_local_engine():
+    global local_melo_engine
+    if local_melo_engine is not None:
+        return local_melo_engine
+    if so is None:
+        raise RuntimeError("sherpa_onnx_missing")
+    folder = root / "vits-melo-tts-zh_en"
+    def path(name):
+        file = folder / name
+        if not file.is_file():
+            raise FileNotFoundError(name)
+        return str(file)
+    vits_kwargs = dict(model=path("model.onnx"), tokens=path("tokens.txt"), lexicon=path("lexicon.txt"))
+    dict_dir = folder / "dict"
+    if dict_dir.is_dir():
+        vits_kwargs["dict_dir"] = str(dict_dir)
+    rules = [path(r) for r in ("phone.fst", "date.fst", "number.fst")]
+    heteronym = folder / "new_heteronym.fst"
+    if heteronym.is_file():
+        rules.append(str(heteronym))
+    settings = so.OfflineTtsConfig(
+        model=so.OfflineTtsModelConfig(
+            vits=so.OfflineTtsVitsModelConfig(**vits_kwargs),
+            num_threads=min(8, os.cpu_count() or 2),
+            provider="cpu",
+        ),
+        rule_fsts=",".join(rules),
+    )
+    if not settings.validate():
+        raise ValueError("model")
+    local_melo_engine = so.OfflineTts(settings)
+    return local_melo_engine
+
+def render_local_sync(req: dict, fallback: bool = False) -> list[dict]:
+    if np is None:
+        raise RuntimeError("numpy_missing")
+    raw_text = req["text"].strip()
+    lang = classify_language(raw_text)
+    with local_lock:
+        kokoro = get_kokoro_en_engine() if lang in ("en", "en_mixed") else None
+        if kokoro is not None:
+            # sid=0 is af_maple (native American English female voice in Kokoro v1.1).
+            text = normalize_english_for_kokoro(raw_text)
+            sound = kokoro.generate(text, sid=0, speed=req["speed"])
+        else:
+            tts = get_local_engine()
+            text = re.sub(r"\b[A-Z]{2,5}\b", lambda m: " ".join(m[0]), raw_text)
+            sound = tts.generate(text, sid=0, speed=req["speed"])
+    samples = np.asarray(sound.samples, dtype=np.float32)
+    rate = sound.sample_rate
+    if not samples.size or not np.all(np.isfinite(samples)) or np.max(np.abs(samples)) < 0.001:
+        raise ValueError("empty")
+    nz = np.where(np.abs(samples) > 0.006)[0]
+    if nz.size:
+        lead = max(0, int(nz[0]) - int(rate * 0.03))
+        trail = min(samples.size, int(nz[-1]) + int(rate * 0.06))
+        samples = samples[lead:trail]
+    if rate == 44100:
+        kernel = np.array([-0.015, 0.0, 0.085, 0.25, 0.36, 0.25, 0.085, 0.0, -0.015], dtype=np.float32)
+        kernel /= kernel.sum()
+        samples = np.convolve(samples, kernel, mode="same")[::2]
+        rate //= 2
+    rms = float(np.sqrt(np.mean(samples * samples)))
+    if rms > 1e-4:
+        gain = min(0.16 / rms, 0.92 / max(float(np.max(np.abs(samples))), 1e-4))
+        samples = np.tanh(samples * gain * 1.05) * 0.95
+    fade = min(int(rate * 0.004), samples.size // 4)
+    if fade > 1:
+        ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+        samples[:fade] *= ramp
+        samples[-fade:] *= ramp[::-1]
+    pcm = (np.clip(samples, -1.0, 1.0) * 32767).astype("<i2")
+    parts = []
+    start = 0
+    while start < pcm.size:
+        end = pcm.size
+        if req.get("shortClips") and end - start > int(rate * 1.2):
+            left = start + int(rate * 0.8)
+            right = min(pcm.size, start + int(rate * 1.2))
+            window = pcm[left:right].astype(np.float32)
+            if window.size >= 64:
+                energy = np.convolve(np.abs(window), np.ones(64, dtype=np.float32), mode="valid")
+                end = left + int(np.argmin(energy)) + 32
+            else:
+                end = right
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wav:
+            wav.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+            wav.writeframes(pcm[start:end].tobytes())
+        clip = {
+            "base64": base64.b64encode(buf.getvalue()).decode("ascii"),
+            "seconds": round((end - start) / rate, 4),
+            "mimeType": "audio/wav",
+        }
+        if fallback:
+            clip["fallback"] = True
+        parts.append(clip)
+        start = end
+    return parts
+
+def send_response(payload: dict):
+    line = json.dumps(payload, separators=(",", ":"))
+    with write_lock:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+
+async def warmup_edge():
+    if edge_tts is None:
+        return
+    async def prime(sample: str, voice_name: str):
+        try:
+            await asyncio.wait_for(
+                _edge_stream_once(sample, voice_name, "+0%", get_edge_connector()),
+                timeout=6.0,
+            )
+        except Exception:
+            pass
+    await asyncio.gather(
+        prime("就绪", EDGE_VOICES_ZH["ava"]),
+        prime("Ready.", EDGE_VOICES_EN["ava"]),
+    )
+
+async def handle_request(envelope: dict):
+    if "config" in envelope and isinstance(envelope["config"], dict):
+        cfg = envelope["config"]
+        runtime_config["googleCloudApiKey"] = str(cfg.get("googleCloudApiKey") or "").strip()
+        runtime_config["geminiApiKey"] = str(cfg.get("geminiApiKey") or "").strip()
+        runtime_config["geminiModel"] = str(cfg.get("geminiModel") or "gemini-3.8-flash-tts").strip() or "gemini-3.8-flash-tts"
+        return
+    if envelope.get("warmup"):
+        await warmup_edge()
+        return
+    req_id = envelope.get("reqId")
+    req = envelope.get("input", envelope)
+    voice = req.get("voice", "ava")
+    strict = bool(req.get("strict"))
+    try:
+        if voice in GOOGLE_VOICES:
+            gcp_key = runtime_config["googleCloudApiKey"]
+            gem_key = runtime_config["geminiApiKey"]
+            gem_model = runtime_config["geminiModel"]
+            doc_lang = req.get("docLang") or ("zh" if classify_language(req.get("text", "")) == "zh" else "en")
+            last_google_err = None
+            parts = None
+            # 1. If user saved a Vertex AI Auth Key (AQ. bound to Agent Platform API in GCP), use $300-credit Vertex Gemini TTS first!
+            if gcp_key.startswith("AQ."):
+                try:
+                    parts = await asyncio.wait_for(render_gemini(req, gcp_key, gem_model, vertex=True), timeout=22.0)
+                except Exception as exc:
+                    last_google_err = exc
+            # 2. Next prefer direct Gemini TTS API (3.8 -> 3.8-lite -> 3.1 -> 2.5-flash -> 2.5-pro, true human LLM prosody).
+            if parts is None and gem_key:
+                try:
+                    parts = await asyncio.wait_for(render_gemini(req, gem_key, gem_model, vertex=False), timeout=22.0)
+                except Exception as exc:
+                    last_google_err = exc
+            # 3. For English-dominant documents, Google Cloud Chirp 3: HD (24kHz lossless WAV, 1M free chars/mo) is crisp and consistent;
+            #    for Chinese-dominant documents, never switch mid-reply to English/Mandarin Chirp 3 HD — fall back cleanly to one native Edge voice.
+            if parts is None and gcp_key and not gcp_key.startswith("AQ.") and doc_lang == "en":
+                try:
+                    parts = await asyncio.wait_for(render_google_cloud(req, gcp_key), timeout=18.0)
+                except Exception as exc:
+                    last_google_err = exc
+            if parts is None:
+                if strict:
+                    if not gcp_key and not gem_key:
+                        raise RuntimeError("No Google API key configured. Paste a Google Cloud TTS or Gemini API key above and click Save first.")
+                    raise RuntimeError(str(last_google_err) if last_google_err else "Google TTS request failed.")
+                is_quota = last_google_err is not None and ("429" in str(last_google_err) or "quota" in str(last_google_err).lower())
+                reason = (
+                    "Add a Google Cloud or Gemini API key in Settings → Plugins → Read Aloud to use Google HD voices (using Edge fallback)."
+                    if not gcp_key and not gem_key
+                    else (
+                        "Gemini free-tier daily quota reached (~50 req/day, resets midnight PT) — using consistent Edge voice."
+                        if is_quota
+                        else "Google HD voice unavailable — using consistent Edge voice."
+                    )
+                )
+                edge_req = {**req, "voice": GOOGLE_EDGE_FALLBACK.get(voice, "ava"), "docLang": doc_lang}
+                try:
+                    parts = await asyncio.wait_for(render_edge(edge_req), timeout=14.0)
+                except Exception:
+                    parts = await asyncio.to_thread(render_local_sync, req, True)
+                    reason = (
+                        "Add a Google API key in Settings → Plugins → Read Aloud (network unavailable — using Kokoro Offline)."
+                        if not gcp_key and not gem_key
+                        else "Network unavailable — switched to Kokoro Offline voice."
+                    )
+                for c in parts:
+                    c["fallback"] = True
+                    c["fallbackReason"] = reason
+        elif voice in EDGE_VOICES:
+            try:
+                parts = await asyncio.wait_for(render_edge(req), timeout=14.0)
+            except Exception:
+                parts = await asyncio.to_thread(render_local_sync, req, True)
+                for c in parts:
+                    c["fallbackReason"] = "Network unavailable — switched to Kokoro Offline voice."
+        else:
+            parts = await asyncio.to_thread(render_local_sync, req, False)
+        send_response({"reqId": req_id, "parts": parts})
+    except FileNotFoundError:
+        send_response({"reqId": req_id, "error": "Local voice model files are missing. Check your models directory."})
+    except Exception as exc:
+        msg = str(exc) if strict else "Couldn't synthesize this passage. Retry or skip ahead."
+        send_response({"reqId": req_id, "error": msg, "kind": type(exc).__name__})
+
+async def main():
+    loop = asyncio.get_running_loop()
+    tasks = set()
+    sem = asyncio.Semaphore(10)
+
+    async def bounded(envelope):
+        async with sem:
+            await handle_request(envelope)
+
+    def read_line():
+        return sys.stdin.readline()
+
+    while True:
+        line = await loop.run_in_executor(None, read_line)
+        if not line:
+            break
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            envelope = json.loads(line)
+        except Exception:
+            continue
+        if "config" in envelope and isinstance(envelope["config"], dict):
+            await handle_request(envelope)
+            continue
+        task = asyncio.create_task(bounded(envelope))
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    if edge_connector is not None:
+        await edge_connector.close()
+    if google_session is not None and not google_session.closed:
+        await google_session.close()
+
+asyncio.run(main())
+`;

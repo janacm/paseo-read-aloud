@@ -1,0 +1,20 @@
+{
+  "id": "paseo-read-aloud",
+  "name": "Read Aloud",
+  "description": "Audiobook-style text-to-speech reader for agent replies with Google Gemini/Chirp HD voices, free Edge Neural voices, offline Kokoro TTS, live seek preview, ±15s skip, 0.8x–3x speed, chapters TOC, and cross-chat controls.",
+  "media": [
+    "assets/inline-player.png",
+    "assets/chapters-speed.png",
+    "assets/cross-chat.png"
+  ],
+  "translations": {
+    "zh-CN": {
+      "name": "悦读 · 语音朗读",
+      "description": "有声书式模型回复朗读器：支持 Google Gemini / Chirp 高清真人音色、微软免费神经语音与本地离线 Kokoro 兜底，支持拖动预览、±15 秒快进快退、0.8×–3× 实时倍速、章节目录、断点续听与跨对话控制条。"
+    }
+  },
+  "requirements": {
+    "paseo": ">=0.21.5",
+    "app": ">=0.21.0"
+  }
+}
