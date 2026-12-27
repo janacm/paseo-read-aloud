@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { Speech } from "./server/speech";
 import {
-  bookmark, initialBookmark, normalizeSpeed, normalizeVoice, progressRpc, speakRpc,
+  bookmark, initialBookmark, normalizeSpeed, normalizeVoice, progressRpc, speakRpc, speechStream,
   voiceSettings, type Bookmark,
 } from "./shared/reader";
 
@@ -67,6 +67,17 @@ export default function contribute(server: PluginServerContext) {
   const dir = join(home, "read-aloud");
   const file = join(dir, "progress.json");
   server.handle(speakRpc, (input) => speech.speak(input));
+  server.handle(speechStream, async (input, { push, signal }) => {
+    const buffer = speech.request(input, signal);
+    for (let index = 0; !signal.aborted; index++) {
+      await buffer.wait(index);
+      if (signal.aborted) return;
+      if (buffer.error) throw buffer.error;
+      const clip = buffer.clips[index];
+      if (!clip) return;
+      await push({ ...clip, index });
+    }
+  });
   server.handle(progressRpc, ({ id, save }) => {
     const key = createHash("sha256").update(id).digest("hex");
     const entries = readBookmarks(file);

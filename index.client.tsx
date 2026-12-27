@@ -8,7 +8,7 @@ import {
   ComposerPill, copyText, Icon, Markdown, ScrollView, SidebarRow, useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useInfiniteQuery } from "@tanstack/react-query";
-import { useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Pressable, Text, View } from "react-native";
 import { z } from "zod";
 import { isReply, plain } from "./client/article";
@@ -18,7 +18,7 @@ import {
   agentDeepLink, initialPopupMode, isRunning, pillPresentation,
   Player, sidebarPresentation, type Reading, type Reply,
 } from "./client/player";
-import { prepareWebClip, stopAllWebAudio, webOutput } from "./client/web";
+import { followWebReply, prepareWebClip, stopAllWebAudio, webOutput } from "./client/web";
 
 const schema = z.object({ text: z.string(), messageId: z.string() });
 const replyId = (agent: string, messageId: string | undefined, time: Date | string, text: string) =>
@@ -150,8 +150,16 @@ export default function contribute(client: PluginClientContext) {
   function Message({ agentId, item, theme, timestamp }: PluginTimelineItemProps<z.infer<typeof schema>>) {
     const { text, messageId } = item.data;
     const id = replyId(agentId, messageId, timestamp, text);
+    const container = useRef<View>(null);
+    const article = useSyncExternalStore(player.subscribe, () => {
+      const r = player.snapshot();
+      return r?.id === id && r.phase !== "done" && r.phase !== "error" ? r.article : null;
+    });
+    useEffect(() => {
+      if (article) return followWebReply(container.current, article, player, theme.colors);
+    }, [article, theme.colors]);
     return (
-      <View style={{ gap: 6 }}>
+      <View ref={container} style={{ gap: 6 }}>
         <View testID="assistant-message">
           <Markdown>{text}</Markdown>
         </View>
@@ -245,7 +253,7 @@ export default function contribute(client: PluginClientContext) {
               <SourceBanner reading={reading} hostId={host.id} theme={theme}
                 currentAgentId={agentId} compact={props.layout.compact} onClosePopover={close} />
             )}
-            <Controls key={reading.id} theme={theme} reading={reading} player={player}
+            <Controls key={reading.id} theme={theme} reading={reading} player={player} onLocated={close}
               onOpenSettings={openVoiceSettings ? () => { close(); openVoiceSettings(); } : undefined} />
           </View>
         ) : (
@@ -272,7 +280,7 @@ export default function contribute(client: PluginClientContext) {
           <View style={{ gap: 6 }}>
             <SourceBanner reading={reading} hostId={host.id} theme={theme}
               compact={layout.compact} onClosePopover={close} />
-            <Controls key={reading.id} theme={theme} reading={reading} player={player}
+            <Controls key={reading.id} theme={theme} reading={reading} player={player} onLocated={close}
               onOpenSettings={openVoiceSettings ? () => { close(); openVoiceSettings(); } : undefined} />
           </View>
         ) : (
@@ -316,14 +324,34 @@ export default function contribute(client: PluginClientContext) {
     );
   }
 
-  function ReaderPill({ agentId, openPopover }: PluginComposerPillItemProps) {
+  function ReaderPill({ agentId, openPopover, theme }: PluginComposerPillItemProps) {
     const key = useSyncExternalStore(player.subscribe, () => {
-      const s = pillPresentation(player.snapshot(), agentId);
-      return s ? `${s.icon}\0${s.label}\0${s.title}` : "";
+      const reading = player.snapshot();
+      const s = pillPresentation(reading, agentId);
+      return s && reading ? `${s.icon}\0${s.label}\0${s.title}\0${Math.round(reading.fraction * 100)}` : "";
     });
     if (!key) return null;
-    const [icon, label, title] = key.split("\0");
-    return <ComposerPill icon={icon} label={label} title={title} onPress={() => openPopover(Popup)} />;
+    const [icon, label, title, percent] = key.split("\0");
+    return (
+      <View>
+        <ComposerPill icon={icon} label={label} title={title} onPress={() => openPopover(Popup)} />
+        <View pointerEvents="none" style={{ position: "absolute", left: 14, right: 14, bottom: 2,
+          height: 2, borderRadius: 1, backgroundColor: theme.colors.border }}>
+          <View style={{ height: 2, borderRadius: 1, backgroundColor: theme.colors.accent, width: `${Number(percent)}%` }} />
+        </View>
+      </View>
+    );
+  }
+
+  function FollowPill({ agentId, openPopover }: PluginComposerPillItemProps) {
+    const detached = useSyncExternalStore(player.subscribe, () => {
+      const r = player.snapshot();
+      return r?.agent === agentId && !!r.word && !!r.detached;
+    });
+    if (!detached) return null;
+    return <ComposerPill icon="LocateFixed" label="Back to reading" onPress={() => {
+      if (!player.reveal()) openPopover(Popup);
+    }} />;
   }
 
   const cleanups: (() => void)[] = [];
@@ -338,6 +366,7 @@ export default function contribute(client: PluginClientContext) {
     );
   }
   cleanups.push(client.addComposerPillItem({ id: "listen", title: "Read Aloud", Component: ReaderPill }));
+  cleanups.push(client.addComposerPillItem({ id: "follow", title: "Back to reading", Component: FollowPill }));
   if (typeof client.addSidebarFooterItem === "function") {
     cleanups.push(client.addSidebarFooterItem({ id: "now-playing", title: "Read Aloud", Component: SidebarPlayer }));
   }

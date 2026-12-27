@@ -1,11 +1,12 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { prepare, locate, isReply } = require("../.test-build/client/article.js");
+const { alignWords, captionSpan, estimatedWord, indexReply, timedWord } = require("../.test-build/client/read-along.js");
 const {
   Player, pillPresentation, sidebarPresentation, initialPopupMode, agentDeepLink,
   buildSpeechBatches, detectArticleLang,
 } = require("../.test-build/client/player.js");
-const { progressRpc, initialBookmark, normalizeVoice, normalizeSpeed, speeds, skipSeconds } = require("../.test-build/shared/reader.js");
+const { audio, progressRpc, speechStream, initialBookmark, normalizeVoice, normalizeSpeed, speeds, skipSeconds } = require("../.test-build/shared/reader.js");
 
 const next = () => new Promise(resolve => setImmediate(resolve));
 const answer = { id: "a", agent: "one", text: "First paragraph.\nSecond paragraph.\nThird paragraph.\nFourth paragraph." };
@@ -14,14 +15,14 @@ const clips = [
   { base64: "two", seconds: 1, mimeType: "audio/mpeg" },
 ];
 
-function fakeHost() {
+function fakeHost(defaults = initialBookmark) {
   const saved = new Map();
   const plays = [];
   const host = {
     async rpc(contract, input) {
       if (contract !== progressRpc) return clips;
       if (input.save) saved.set(input.id, input.save);
-      return saved.get(input.id) ?? initialBookmark;
+      return saved.get(input.id) ?? defaults;
     },
     playAudio({ base64, mimeType }) {
       const { promise, resolve } = Promise.withResolvers();
@@ -31,6 +32,175 @@ function fakeHost() {
   };
   return { host, plays, saved };
 }
+
+function streamingHost() {
+  const { host, plays, saved } = fakeHost({ ...initialBookmark, voice: "aoede" });
+  const requests = [];
+  const rpc = host.rpc;
+  host.rpc = (contract, input) => {
+    assert.equal(contract.name, progressRpc.name, "do not synthesize again before restoring the saved position");
+    return rpc(contract, input);
+  };
+  host.subscribe = (contract, input, push, options) => {
+    assert.equal(contract, speechStream);
+    let index = 0;
+    const request = {
+      input, released: false,
+      audio(base64, seconds = 1, options = {}) {
+        push(speechStream.event.parse({ index: index++, base64, seconds, mimeType: "audio/wav", model: "active", ...options }));
+      },
+      reconnect() { index = 0; },
+      close: error => options.onClosed({ error }),
+    };
+    requests.push(request);
+    return Object.assign(() => { request.released = true; }, { ready: Promise.resolve() });
+  };
+  return { host, requests, plays, saved };
+}
+
+test("a short opener streams with its following lines, then the next chapter buffers while the first clip plays", async t => {
+  const { host, requests, plays } = streamingHost();
+  const p = new Player(host);
+  t.after(p.close);
+  const text = "早上好。\n今天我们沿河边散步。\n看看桥头的花店。\n## 午后\n回到街角。";
+  await p.select({ ...answer, text });
+  assert.equal(requests.length, 1);
+  assert.match(requests[0].input.text, /^早上好。.*花店。$/s);
+  requests[0].audio("first");
+  await next();
+  assert.equal(plays[0].base64, "first", "first sound must not wait for end of stream");
+  assert.equal(requests[1].input.preferredModel, "active");
+  assert.equal(requests[1].input.docLang, "zh");
+  requests[1].audio("chapter");
+  requests[1].close();
+  requests[0].audio("continuation");
+  requests[0].close();
+  await next();
+  assert.equal(plays.length, 1);
+  for (const [i, expected] of ["first", "continuation", "chapter"].entries()) {
+    assert.equal(plays[i].base64, expected);
+    plays[i].resolve();
+    await next();
+  }
+  assert.equal(p.snapshot().phase, "done");
+  assert.equal(requests.length, 2);
+  p.close();
+});
+
+test("a buffered seek reuses audio, starvation shows loading, and stopped or failed streams cannot play stale clips", async t => {
+  const { host, requests, plays } = streamingHost();
+  const p = new Player(host);
+  t.after(p.close);
+  await p.select(answer);
+  requests[0].audio("old");
+  await next();
+  plays[0].resolve();
+  await next();
+  assert.equal(p.snapshot().phase, "loading");
+  requests[0].reconnect();
+  requests[0].audio("old");
+  requests[0].audio("new");
+  requests[0].close();
+  await next();
+  assert.equal(p.snapshot().phase, "playing");
+  assert.equal(plays[1].base64, "new", "a replayed relay event must not repeat audio");
+  p.pause();
+  p.seek(0.72, false);
+  plays[1].resolve();
+  await next();
+  assert.equal(plays.length, 2);
+  p.toggle();
+  await next();
+  assert.equal(plays[2].base64, "new");
+  assert.equal(requests.length, 1);
+  plays[2].resolve();
+  await next();
+  await p.select({ ...answer, id: "b", text: "下一篇。" });
+  requests.at(-1).close(new Error("Stream interrupted"));
+  await next();
+  assert.match(p.snapshot().error, /interrupted/);
+  p.toggle();
+  const later = requests.at(-1);
+  p.close();
+  assert.equal(later.released, true);
+  later.audio("late");
+  await next();
+  assert.equal(plays.length, 3);
+  assert.equal(p.snapshot(), null);
+});
+
+test("the mobile reader stops waiting on a silent relay and can retry without replaying late audio", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { host, requests, plays } = streamingHost();
+  const p = new Player(host);
+  t.after(p.close);
+  await p.select(answer);
+  t.mock.timers.tick(20_000);
+  await next();
+  assert.equal(requests[0].released, true);
+  assert.equal(p.snapshot().phase, "error");
+  p.toggle();
+  requests[0].audio("stale");
+  requests[1].audio("retry");
+  requests[1].close();
+  await next();
+  assert.deepEqual(plays.map(x => x.base64), ["retry"]);
+  plays[0].resolve();
+});
+
+test("a cold bookmark starts with the selected paragraph instead of generating already-read lines", async t => {
+  const { host, requests, saved } = streamingHost();
+  const p = new Player(host);
+  t.after(p.close);
+  saved.set(answer.id, { ...initialBookmark, voice: "aoede", fraction: 0.6 });
+  await p.select(answer);
+  assert.match(requests[0].input.text, /^Third paragraph\./);
+  p.pause();
+  p.toggle();
+  assert.equal(requests.length, 1);
+});
+
+test("skipping chapters releases stale network requests even if more chapters follow", async t => {
+  const { host, requests, plays } = streamingHost();
+  const p = new Player(host);
+  t.after(p.close);
+  const text = Array.from({ length: 5 }, (_, i) => `## 第${i + 1}章\n一条小河穿过小镇。`).join("\n");
+  await p.select({ ...answer, text });
+  const { article } = p.snapshot();
+  requests[0].audio("old");
+  await next();
+  assert.equal(requests.length, 2);
+  p.seek(article.chapters[2].start / article.seconds, true);
+  assert.ok(requests[0].released && requests[1].released);
+  requests[1].audio("stale");
+  requests[2].audio("target");
+  plays[0].resolve();
+  await next();
+  assert.equal(plays[1].base64, "target");
+  p.close();
+  plays[1].resolve();
+});
+
+test("a seek beyond the buffered audio still plays the intended tail when a stream finishes early", async t => {
+  const { host, requests, saved, plays } = streamingHost();
+  saved.set("a", { ...initialBookmark, voice: "aoede", fraction: 0.78 });
+  const p = new Player(host);
+  t.after(p.close);
+  await p.select({ ...answer, text: "一条跑得很快的小狗，绕着池塘走了一个上午，接着沿着河边的小路跑回了家。" });
+  for (let i = 0; i < 5; i++) {
+    requests[0].audio(`clip-${i}`);
+    await next();
+  }
+  requests[0].close();
+  await next();
+  assert.equal(plays[0]?.base64, "clip-3");
+  plays[0].resolve();
+  await next();
+  assert.equal(plays[1]?.base64, "clip-4");
+  plays[1].resolve();
+  await next();
+  assert.equal(p.snapshot().phase, "done");
+});
 
 test("long Markdown keeps sections, reads tables by header and strips paths, code and URLs", () => {
   const chapter = n => `## ${n}. Forecast and Analysis\nBody [News](https://example.com/a) grew 15%.\n`;
@@ -57,6 +227,260 @@ test("timeline markers and cancellation notices are not read, and natural senten
     // Natural sentences must NOT be shredded into choppy fragments
     assert.equal(article.passages.length, 1);
   }
+});
+
+test("timed speech follows the media clock, holds through silence and pause, and can return without seeking", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const { host, requests } = streamingHost();
+  const text = "## 今天\n今天听 Read Aloud。";
+  let seconds = 0;
+  const starts = [];
+  const player = new Player(host, (_, offset) => {
+    starts.push(offset);
+    const { promise, resolve } = Promise.withResolvers();
+    return { done: promise, position: () => seconds, stop: resolve, setSpeed() {} };
+  });
+  t.after(player.close);
+  await player.select({ ...answer, text });
+  const words = [
+    { text: "今天", start: 0.1, duration: 0.4 },
+    { text: "今天", start: 1.2, duration: 0.4 },
+    { text: "听", start: 1.6, duration: 0.2 },
+    { text: "Read", start: 1.9, duration: 0.4 },
+    { text: "Aloud", start: 2.4, duration: 0.5 },
+  ];
+  requests[0].audio("edge", 3, { fallback: true, words });
+  requests[0].close();
+  await next();
+  const current = s => {
+    seconds = s;
+    t.mock.timers.tick(160);
+    const { article, word } = player.snapshot();
+    return [word.passage, article.passages[word.passage].text.slice(word.start, word.end)];
+  };
+  assert.deepEqual(current(0.15), [0, "今"]);
+  assert.deepEqual(current(0.33), [0, "天"]);
+  assert.deepEqual(current(1.12), [0, "天"], "silence does not advance the cursor");
+  assert.deepEqual(current(1.26), [1, "今"]);
+  player.configure({ speed: 2 });
+  assert.deepEqual(current(2), [1, "Read"]);
+  player.detach();
+  player.pause();
+  const before = player.snapshot();
+  assert.equal(before.detached, true);
+  assert.deepEqual(current(2.65), [1, "Read"]);
+  const remove = player.registerSource(() => true);
+  assert.equal(player.reveal(), true);
+  assert.equal(player.snapshot().fraction, before.fraction);
+  assert.equal(player.snapshot().detached, false);
+  assert.equal(player.snapshot().phase, "paused");
+  assert.deepEqual(starts, [0]);
+  remove();
+  assert.equal(player.reveal(), false);
+  player.seek(1, false);
+  assert.equal(player.snapshot().word, undefined);
+});
+
+test("the text index skips synthesized list and table labels and points at the right repeated sentence", () => {
+  const article = prepare([
+    "1. **今天** 1 年。", "2. 明天 2 年。", "", "| 项目 | 结论 |", "|---|---|", "| A | 好 |", "| B | 好 |",
+    "", "**结论**：两个都好。", "再读[这句](https://example.org)。再读这句。",
+  ].join("\n"));
+  const rendered = "今天 1 年。明天 2 年。A好B好结论：两个都好。再读这句。再读这句。";
+  const map = indexReply(article, rendered);
+  const cues = alignWords(article, 0, article.passages.length - 1)(
+    article.passages.map((p, i) => ({ text: p.text, start: i, duration: 1 }))
+  );
+  const hit = word => {
+    const range = map.get(word);
+    return range ? rendered.slice(range.start, range.end) : "";
+  };
+  assert.equal(cues.map(c => hit(c.word)).join(""), "今天1年明天2年A好B好结论两个都好再读这句再读这句");
+  const last = cues.at(-1).word;
+  assert.equal(map.get(last).start, rendered.lastIndexOf("句"));
+  assert.equal(hit(last.sentence), "再读这句。");
+});
+
+test("mobile word events may span several clips, and spoken English comparisons must not skip ahead", () => {
+  const article = prepare("Read >100 req/s with more than one test. Then continue.");
+  const align = alignWords(article, 0, 0);
+  const events = words => words.split(" ").map((text, i) => ({ text, start: i, duration: 0.8 }));
+  const first = align(events("Read more than 100 requests per second with"));
+  assert.equal(timedWord(first, 3.2).key, "100");
+  assert.equal(timedWord(first, 7.1).key, "with");
+  const nextClip = align(events("more than one test Then continue"));
+  assert.equal(timedWord(nextClip, 0.3).key, "more");
+  assert.equal(timedWord(nextClip, 4.2).key, "then");
+});
+
+test("long untimed passages page through a narrow caption without truncating the active word", () => {
+  const a = prepare("开头。" + "春天的早晨，沿河边散步，".repeat(12) + "最后一个字。\nDr. Miller’s boat sails. The trip continues.");
+  const seen = new Set();
+  for (let i = 0; i < 300; i++) {
+    const word = estimatedWord(a, i / 300);
+    const text = a.passages[word.passage].text;
+    const page = captionSpan(text, word, 16);
+    assert.ok(page.start <= word.start && page.end >= word.end);
+    assert.ok(page.end - page.start < 42);
+    seen.add(text.slice(word.start, word.end));
+  }
+  for (const token of ["开", "晨", "字", "Miller’s", "continues"]) assert.ok(seen.has(token));
+});
+
+test("a pinned chat tracks long playback, returns from a hidden window and respects manual reading", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const Module = require("node:module");
+  const load = Module._load;
+  const path = require.resolve("../.test-build/client/web.js");
+  t.mock.method(Module, "_load", function (request, ...args) {
+    return request === "react-native" ? { Platform: { OS: "web" } } : load.call(this, request, ...args);
+  });
+  delete require.cache[path];
+  const { followWebReply } = require(path);
+  const markers = new Map([["other-plugin", new Set()]]);
+  const row = { closest: () => null };
+  const nodes = ["第一", "句。", "第二句。", "第三句。", "第四句。", "第五句。"].map(data => ({ data, parentElement: row }));
+  const positions = [260, 260, 378, 528, 730, 1190];
+  let offset = 1000, intent = false, pinned = true, cancelGlide = false;
+  const scroll = Object.assign(new EventTarget(), {
+    clientHeight: 500, scrollHeight: 1500, scrollTop: offset,
+    getBoundingClientRect: () => ({ top: 0 }),
+    scrollTo({ top, behavior }) {
+      if (cancelGlide && behavior === "smooth") return;
+      this.scrollTop = top;
+      this.dispatchEvent(new Event("scroll"));
+    },
+  });
+  const root = { closest: () => scroll };
+  const container = { querySelector: () => root };
+  scroll.addEventListener("wheel", e => { intent = e.deltaY < 0; });
+  scroll.addEventListener("scroll", () => {
+    if (intent && scroll.scrollTop < offset) pinned = false;
+    offset = scroll.scrollTop;
+  });
+  let resize;
+  const globals = {
+    document: Object.assign(new EventTarget(), {
+      head: { appendChild() {} }, createElement: () => ({ remove() {} }),
+      createTreeWalker: () => {
+        const iter = nodes.values();
+        return { nextNode: () => iter.next().value };
+      },
+      createRange: () => ({
+        setStart(node, i) { this.first = node; this.i = i; },
+        setEnd(node, i) { this.last = node; this.j = i; },
+        getBoundingClientRect() {
+          const top = positions[nodes.indexOf(this.first)] - scroll.scrollTop;
+          return { height: 20, top, bottom: top + 20 };
+        },
+      }),
+    }),
+    CSS: { highlights: markers }, Highlight: class extends Set {},
+    MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { constructor(cb) { resize = cb; } observe() {} disconnect() { resize = undefined; } },
+    WheelEvent: class extends Event { constructor(type, options) { super(type); this.deltaY = options.deltaY; } },
+    window: Object.assign(new EventTarget(), { matchMedia: () => ({ matches: !cancelGlide }) }),
+    requestAnimationFrame: callback => setTimeout(callback, 16),
+    cancelAnimationFrame: timer => clearTimeout(timer),
+  };
+  for (const [k, v] of Object.entries(globals)) {
+    const prev = Object.getOwnPropertyDescriptor(globalThis, k);
+    Object.defineProperty(globalThis, k, { configurable: true, value: v });
+    t.after(() => { if (prev) Object.defineProperty(globalThis, k, prev); else delete globalThis[k]; });
+  }
+  t.after(() => { delete require.cache[path]; });
+  const { host, saved } = fakeHost();
+  saved.set(answer.id, { ...initialBookmark, voice: "ava" });
+  const original = host.rpc;
+  host.rpc = (contract, input) => contract === progressRpc ? original(contract, input)
+    : Promise.resolve([{ base64: "spoken", seconds: 20, mimeType: "audio/mpeg" }]);
+  let position = 0;
+  const p = new Player(host, () => {
+    const { promise, resolve } = Promise.withResolvers();
+    return { done: promise, position: () => position, stop: resolve };
+  });
+  t.after(p.close);
+  await p.select({ ...answer, text: nodes.map(n => n.data).join("") });
+  await next();
+  function advance(to) {
+    position = to;
+    t.mock.timers.tick(160);
+  }
+  const cleanup = followWebReply(container, p.snapshot().article, p, { accent: "green", accentForeground: "white" });
+  if (pinned) scroll.scrollTop = 1000; // Caption changes ordinarily re-pin the Paseo viewport.
+  assert.ok(scroll.scrollTop < 260);
+  assert.ok(!p.snapshot().detached);
+  const mark = kind => [...Array.from(markers).find(([id]) => id.endsWith(kind))[1]][0];
+  assert.equal(mark("-sentence").first, nodes[0]);
+  assert.equal(mark("-sentence").last, nodes[1]);
+  assert.equal(mark("-word").j, 1);
+  const firstTop = scroll.scrollTop;
+  scroll.dispatchEvent(new WheelEvent("wheel", { deltaY: 1 }));
+  scroll.scrollTop++;
+  scroll.dispatchEvent(new Event("scroll"));
+  t.mock.timers.tick(600);
+  assert.ok(!p.snapshot().detached, "a one-pixel nudge must not disable the rest of the book");
+  advance(4.2);
+  assert.equal(mark("-word").first, nodes[2]);
+  assert.ok(scroll.scrollTop === firstTop + 1, "no movement while the line is still comfortable");
+  scroll.dispatchEvent(new WheelEvent("wheel", { deltaY: 250 }));
+  scroll.scrollTop = 340;
+  scroll.dispatchEvent(new Event("scroll"));
+  t.mock.timers.tick(680);
+  assert.ok(p.snapshot().detached, "scrolling ahead gives the user control");
+  advance(8.2);
+  assert.equal(scroll.scrollTop, 340);
+  assert.ok(!p.snapshot().detached, "resume without a jump when speech catches up to the visible text");
+  p.seek(0, true);
+  await next();
+  advance(0);
+  cancelGlide = true;
+  advance(8.2);
+  t.mock.timers.tick(800);
+  cancelGlide = false;
+  assert.ok(scroll.scrollTop > firstTop + 80, "advance before the line hits the bottom of the screen");
+  const mid = scroll.scrollTop;
+  advance(9.3);
+  assert.equal(scroll.scrollTop, mid, "a word change on the same line must not scroll");
+  scroll.clientHeight = 0;
+  advance(16.3);
+  scroll.clientHeight = 500;
+  document.dispatchEvent(new Event("visibilitychange"));
+  t.mock.timers.tick(50);
+  assert.ok(scroll.scrollTop > 850, "restore the current line even without a new word notification");
+  scroll.clientHeight = 210;
+  resize();
+  t.mock.timers.tick(50);
+  assert.ok(positions[5] - scroll.scrollTop < 150, "a shorter viewport keeps space after the current line");
+  scroll.clientHeight = 500;
+  // Chrome can apply the compositor scroll before the passive wheel listener.
+  scroll.scrollTop = 200;
+  scroll.dispatchEvent(new WheelEvent("wheel", { deltaY: -600 }));
+  scroll.dispatchEvent(new Event("scroll"));
+  advance(18.2);
+  t.mock.timers.tick(3500);
+  assert.ok(p.snapshot().detached);
+  assert.equal(scroll.scrollTop, 200, "do not fight somebody reading another paragraph");
+  const fraction = p.snapshot().fraction;
+  assert.ok(p.reveal());
+  assert.ok(scroll.scrollTop > 850);
+  assert.equal(p.snapshot().fraction, fraction);
+  scroll.dispatchEvent(new WheelEvent("wheel", { deltaY: -700 }));
+  scroll.scrollTop = 100;
+  scroll.dispatchEvent(new Event("scroll"));
+  t.mock.timers.tick(750);
+  assert.ok(p.snapshot().detached);
+  p.pause();
+  assert.equal(scroll.scrollTop, 100);
+  p.toggle();
+  await next();
+  advance(18.3);
+  assert.ok(!p.snapshot().detached && scroll.scrollTop > 850, "resuming narration follows even within the same word");
+  cleanup();
+  assert.equal(resize, undefined);
+  scroll.dispatchEvent(new WheelEvent("wheel", { deltaY: 20 }));
+  assert.equal(p.snapshot().detached, false);
+  assert.deepEqual([...markers.keys()], ["other-plugin"]);
 });
 
 test("legacy voice IDs migrate seamlessly and Google HD voices normalize cleanly", () => {
@@ -212,10 +636,11 @@ test("speed presets cover 1.5x/2x/2.5x/3x, live desktop speed switch needs zero 
   });
 
   const reply = { id: "fast-start", agent: "one", text: "First passage starts immediately." };
-  // Default voice is free Edge ("ava") -> hover prewarm warms passage 0 silently and hits cache on Play!
+  // The default free Edge voice prewarms once without starting playback.
   p.prewarm(reply);
   await next();
   assert.equal(speakCalls.length, 1);
+  assert.equal(speakCalls[0].voice, "ava");
   assert.equal(appliedSpeeds.length, 0);
 
   // Clicking Play reuses the prewarmed passage 0 without calling speakRpc again.
@@ -405,6 +830,73 @@ test("rendered reply keeps testID=assistant-message around Markdown for quote pl
   assert.match(src, /<View\s+testID="assistant-message">\s*<Markdown>\{text\}<\/Markdown>\s*<\/View>/);
 });
 
+test("native seeking uses the host's horizontal gesture, follows the finger, and commits only on release", () => {
+  const Module = require("node:module");
+  const load = Module._load;
+  const react = require("react");
+  const path = require.resolve("../.test-build/client/controls.js");
+  const previews = [];
+  const seeks = [];
+  const reading = { ...initialBookmark, id: "touch", phase: "playing", fraction: 0.5, article: prepare(answer.text) };
+  const player = {
+    snapshot: () => reading,
+    pause: () => { reading.phase = "paused"; },
+    seek: (at, resume) => seeks.push([at, resume]),
+  };
+  const nodes = [];
+  function mount(el) {
+    if (Array.isArray(el)) return el.forEach(mount);
+    if (!el?.props) return;
+    if (typeof el.type === "function") return mount(el.type(el.props));
+    nodes.push(el);
+    mount(el.props.children);
+  }
+  Module._load = (request, ...args) => {
+    if (request === "react") return {
+      ...react, useRef: current => ({ current }),
+      useState: init => [init, v => { if (typeof v === "number") previews.push(v); }],
+    };
+    if (request === "react-native") return { View: "View", Text: "Text", Pressable: "Pressable", Platform: { OS: "ios" } };
+    if (request === "@getpaseo/plugin/client/ui") return { ScrollView: "HostScrollView", Icon: "Icon" };
+    return load(request, ...args);
+  };
+  try {
+    delete require.cache[path];
+    const { Controls } = require(path);
+    mount(Controls({ theme: { colors: {} }, player, reading }));
+    const bar = nodes.find(n => n.props.accessibilityRole === "adjustable").props;
+    bar.onLayout({ nativeEvent: { layout: { width: 300 } } });
+    const surface = nodes.find(n => n.type === "HostScrollView" && n.props.horizontal && n.props.scrollEnabled !== false);
+    assert.ok(surface, "the iOS and Android panel gestures must yield to the seek surface");
+    const events = surface.props;
+    const touch = x => ({ nativeEvent: { locationX: x, pageX: x - 300 + 45 } });
+    const scroll = x => ({ nativeEvent: { contentOffset: { x }, layoutMeasurement: { width: 300 } } });
+    const hit = events.children.props;
+    events.onScroll(scroll(300));
+    hit.onTouchStart(touch(450));
+    events.onScrollBeginDrag(scroll(300));
+    events.onScroll(scroll(210));
+    assert.equal(previews.at(-1), 0.8);
+    events.onScroll(scroll(390));
+    assert.equal(previews.at(-1), 0.2);
+    assert.equal(seeks.length, 0);
+    events.onScrollEndDrag(scroll(420));
+    events.onScroll(scroll(450));
+    assert.deepEqual(seeks, [[0.1, true]]);
+    events.onScroll(scroll(300));
+    hit.onTouchStart(touch(375));
+    hit.onPress(touch(375));
+    assert.deepEqual(seeks.at(-1), [0.25, false]);
+    hit.onTouchStart(touch(450));
+    events.onScrollBeginDrag(scroll(300));
+    events.onScrollEndDrag(scroll(90));
+    assert.deepEqual(seeks.at(-1), [1, false]);
+  } finally {
+    Module._load = load;
+    delete require.cache[path];
+  }
+});
+
 test("webOutput enforces single active audio element and clears src/load on stopAllWebAudio", async () => {
   const Module = require("node:module");
   const origLoad = Module._load;
@@ -488,11 +980,6 @@ test("Player deep-prefetches 5 passages ahead for Edge, 1 ahead for Google HD, a
   saved.set("deep-prefetch-edge", { voice: "ava", speed: 1, fraction: 0 });
   const requested = [];
   const original = host.rpc;
-  host.rpc = (c, i) => {
-    if (c === progressRpc) return original(c, i);
-    requested.push(i.text);
-    return Promise.resolve([{ base64: Buffer.from(i.text).toString("base64"), seconds: 4, mimeType: "audio/mpeg" }]);
-  };
   const prepared = [];
   const p = new Player(
     host,
@@ -505,30 +992,26 @@ test("Player deep-prefetches 5 passages ahead for Edge, 1 ahead for Google HD, a
   );
   const lines = Array.from({ length: 8 }, (_, i) => `Line ${i + 1} content.`).join("\n");
   // Google HD voice (aoede) starts with passage 0 alone, locks model, then prefetches 1 merged batch (lines 2..6)!
-  const googleInputs = [];
   host.rpc = (c, i) => {
     if (c === progressRpc) return original(c, i);
-    if (i.voice === "aoede") googleInputs.push(i);
-    requested.push(i.text);
+    requested.push(i);
     return Promise.resolve([{
       base64: Buffer.from(i.text).toString("base64"),
       seconds: 4,
       mimeType: "audio/mpeg",
-      model: "gemini-3.1-flash-tts-preview",
+      model: i.voice === "aoede" ? "gemini-3.1-flash-tts-preview" : undefined,
     }]);
   };
-  try {
-    await p.select({ id: "deep-prefetch-google", agent: "one", text: lines });
-    await next();
-    await next();
-    assert.equal(googleInputs.length, 2);
-    assert.equal(googleInputs[0].text, "Line 1 content.");
-    assert.match(googleInputs[1].text, /Line 2 content\..*Line 6 content\./);
-    assert.equal(googleInputs[1].preferredModel, "gemini-3.1-flash-tts-preview");
-    assert.equal(googleInputs[0].docLang, "en");
-  } finally {
-    p.close();
-  }
+  await p.select({ id: "deep-prefetch-google", agent: "one", text: lines });
+  await next();
+  await next();
+  const googleInputs = requested.filter(i => i.voice === "aoede");
+  assert.equal(googleInputs.length, 2);
+  assert.equal(googleInputs[0].text, "Line 1 content.");
+  assert.match(googleInputs[1].text, /Line 2 content\..*Line 6 content\./);
+  assert.equal(googleInputs[1].preferredModel, "gemini-3.1-flash-tts-preview");
+  assert.equal(googleInputs[0].docLang, "en");
+  p.close();
 
   // Verify buildSpeechBatches never crosses chapter boundaries and detectArticleLang locks Chinese replies with English snippets to "zh".
   const mixedDoc = prepare("## 第一章\n你好世界。\nPlaying 10% Gemini TTS.\n第二句内容。\n## 第二章\n新章节开始。");
@@ -537,38 +1020,15 @@ test("Player deep-prefetches 5 passages ahead for Edge, 1 ahead for Google HD, a
   assert.equal(batches[0].text, "第一章");
   assert.ok(batches.some((b) => b.text.includes("你好世界") && !b.text.includes("第二章")));
 
-  // Free Edge voice (ava) on a fresh player prefetches 5 passages ahead (passage 0 + next 5 = 6).
+  // Free Edge voice (ava) prefetches 5 passages ahead (passage 0 + next 5 = 6).
   requested.length = 0;
   prepared.length = 0;
-  const edgeInputs = [];
-  host.rpc = (c, i) => {
-    if (c === progressRpc) return original(c, i);
-    if (i.voice === "ava") edgeInputs.push(i);
-    requested.push(i.text);
-    return Promise.resolve([{
-      base64: Buffer.from(i.text).toString("base64"),
-      seconds: 4,
-      mimeType: "audio/mpeg",
-    }]);
-  };
-  const p2 = new Player(
-    host,
-    () => {
-      const { promise, resolve } = Promise.withResolvers();
-      return { done: promise, position: () => 0, stop() { resolve(); } };
-    },
-    undefined,
-    (clip) => prepared.push(clip.base64),
-  );
-  try {
-    await p2.select({ id: "deep-prefetch-edge", agent: "one", text: lines });
-    await next();
-    await next();
-    assert.equal(edgeInputs.length, 6);
-    assert.ok(prepared.includes(Buffer.from("Line 2 content.").toString("base64")));
-  } finally {
-    p2.close();
-  }
+  await p.select({ id: "deep-prefetch-edge", agent: "one", text: lines });
+  await next();
+  await next();
+  assert.equal(requested.filter(i => i.voice === "ava").length, 6);
+  assert.ok(prepared.includes(Buffer.from("Line 2 content.").toString("base64")));
+  p.close();
 
   // Verify prepareWebClip reuses the pre-buffered Audio element instead of constructing a new one.
   const Module = require("node:module");
@@ -613,6 +1073,16 @@ test("Player deep-prefetches 5 passages ahead for Edge, 1 ahead for Google HD, a
     stopAllWebAudio();
     await playing.done;
     assert.equal(revoked, 1);
+
+    const wav = n => ({ base64: Buffer.concat([Buffer.alloc(40), Buffer.of(n), Buffer.alloc(40)]).toString("base64"), seconds: 1, mimeType: "audio/wav" });
+    const first = wav(1), second = wav(2);
+    prepareWebClip(first);
+    prepareWebClip(second);
+    const different = out(second, 0, 1);
+    assert.equal(instances[1].playCalls, 0, "equal length WAVs can share headers and silent tails, not content");
+    assert.equal(instances[2].playCalls, 1);
+    stopAllWebAudio();
+    await different.done;
   } finally {
     Module._load = origLoad;
     delete globalThis.window;
@@ -691,4 +1161,84 @@ test("Python speech worker routes native Conversation en-US voices, handles mixe
   assert.equal(r.pcm_wav_dur, 1.0);
   assert.deepEqual(r.zh_doc_en_bullet, ["zh-CN-XiaoxiaoNeural", null]);
   assert.equal(r.retry_sec, 10044);
+});
+
+test("Edge keeps word timing in seconds through synthesis and the audio contract", () => {
+  const { execFileSync } = require("node:child_process");
+  const { worker } = require("../.test-build/server/worker.js");
+  const probe = worker.replace(/\nasyncio\.run\(main\(\)\)\s*$/, "\n") + String.raw`
+class Stub:
+    class Communicate:
+        def __init__(self, text, **kwargs):
+            assert kwargs["boundary"] == "WordBoundary"
+        async def stream(self):
+            yield {"type": "WordBoundary", "text": "今天", "offset": 1000000, "duration": 3500000}
+            yield {"type": "audio", "data": b"chunk"}
+edge_tts = Stub
+edge_timing = {"boundary":"WordBoundary"}
+mp3_duration_seconds = lambda _: 1
+print(json.dumps([asyncio.run(_edge_stream_once("今天", "voice", "+0%", None))]))
+`;
+  const payload = execFileSync(process.platform === "win32" ? "python.exe" : "python3",
+    ["-I", "-u", "-X", "utf8", "-", "."], { input: probe, encoding: "utf8" });
+  const [clip] = audio.parse(JSON.parse(payload));
+  assert.deepEqual(clip.words, [{ text: "今天", start: 0.1, duration: 0.35 }]);
+  assert.equal(Buffer.from(clip.base64, "base64").toString(), "chunk");
+});
+
+test("one mobile Google request streams playable WAV before completion, preserving every word and PCM sample", () => {
+  const { execFileSync } = require("node:child_process");
+  const { worker } = require("../.test-build/server/worker.js");
+  const probe = worker.replace(/\nasyncio\.run\(main\(\)\)\s*$/, "\n") + String.raw`
+text = "河畔的早晨\n清早，来河边散步的人们逐渐多了起来。沿途能看见不少刚发芽的小树，枝头能听见鸟鸣。"
+pcm = (b"\x00\x12" * 18000 + b"\x00\x00" * 6000) * 6
+calls, messages = [], []
+runtime_config["geminiApiKey"] = "example"
+model_cooldowns.clear()
+finished = False
+
+def record(event):
+    messages.append((finished, event))
+
+class Response:
+    status = 200
+    async def __aenter__(self):
+        self.content = self
+        return self
+    async def __aexit__(self, *args):
+        return False
+    async def iter_chunked(self, size):
+        global finished
+        for start in range(0, len(pcm), 24000):
+            data = base64.b64encode(pcm[start:start+24000]).decode()
+            part = {"inlineData":{"data":data,"mimeType":"audio/L16;codec=pcm;rate=24000"}}
+            line = b"data: " + json.dumps({"candidates":[{"content":{"parts":[part]}}]}).encode() + b"\r\n\r\n"
+            yield line[:19]
+            yield line[19:]
+        finished = True
+        yield b'data: {"candidates":[{"finishReason":"STOP"}]}\n\n'
+
+class Session:
+    closed = False
+    def post(self, url, **kwargs):
+        calls.append((url,kwargs["json"]["contents"][0]["parts"][0]["text"]))
+        return Response()
+
+google_session = Session()
+send_response = record
+asyncio.run(handle_request({"reqId":3,"stream":True,"input":{"voice":"aoede","shortClips":True,"text":text,"speed":1,"docLang":"zh","strict":True}}))
+assert len(calls) == 1 and calls[0][1] == text, ("one request including the heading", len(calls))
+assert messages and not messages[0][0] and messages[0][1].get("partial"), "first audio waited for the entire reply"
+assert messages[-1][0] and not messages[-1][1].get("partial")
+chunks = []
+for _, msg in messages:
+    for clip in msg["parts"]:
+        assert clip["seconds"] <= 2.5
+        assert "Aoede" in clip["provider"]
+        with wave.open(io.BytesIO(base64.b64decode(clip["base64"])), "rb") as w:
+            chunks.append(w.readframes(w.getnframes()))
+assert b"".join(chunks) == pcm
+`;
+  execFileSync(process.platform === "win32" ? "python.exe" : "python3",
+    ["-I", "-u", "-X", "utf8", "-", "."], { input: probe, encoding: "utf8" });
 });

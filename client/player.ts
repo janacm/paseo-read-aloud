@@ -1,6 +1,7 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { initialBookmark, progressRpc, speakRpc, type AudioParts, type Bookmark } from "../shared/reader";
+import { initialBookmark, progressRpc, speakRpc, speechStream, SpeechBuffer, type AudioParts, type Bookmark } from "../shared/reader";
 import { locate, prepare, type Article } from "./article";
+import { alignWords, estimatedWord, timedWord, type ReadingWord } from "./read-along";
 
 export interface Reply {
   id: string;
@@ -13,6 +14,8 @@ export interface Reading extends Bookmark {
   agent: string;
   article: Article;
   phase: "loading" | "playing" | "paused" | "done" | "error";
+  word?: ReadingWord;
+  detached?: boolean;
   provider?: string;
   error?: string;
   warning?: string;
@@ -27,6 +30,7 @@ export type ClipOutput = (clip: AudioParts[number], offset: number, speed: numbe
 
 export const isRunning = (r: Reading) => r.phase === "playing" || r.phase === "loading";
 const clamp = (x: number) => Math.max(0, Math.min(1, x));
+const streamIdleMs = 18_000;
 const isGoogleVoiceId = (voice: string) =>
   voice === "aoede" || voice === "sulafat" || voice === "leda" || voice === "umbriel";
 type DocLang = "zh" | "en";
@@ -46,18 +50,14 @@ export interface SpeechBatch {
   lastIndex: number;
 }
 
-/**
- * For metered LLM voices (Google HD), keep the starting passage alone for fast playback start,
- * then merge up to 5 adjacent passages (~520 chars) within the same chapter to cut API requests 4-5x
- * and keep voice timbre & prosody completely consistent.
- */
-export function buildSpeechBatches(article: Article, first: number, batchSubsequent: boolean): SpeechBatch[] {
+// A stream can include the rest of the paragraph without delaying its first sound.
+export function buildSpeechBatches(article: Article, first: number, group: boolean, stream = false): SpeechBatch[] {
   const batches: SpeechBatch[] = [];
   const list = article.passages;
   let i = first;
   while (i < list.length) {
     const startPart = list[i];
-    if (!batchSubsequent || i === first) {
+    if (!group || (!stream && i === first)) {
       batches.push({ text: startPart.text, start: startPart.start, end: startPart.end, lastIndex: i });
       i++;
       continue;
@@ -67,6 +67,7 @@ export function buildSpeechBatches(article: Article, first: number, batchSubsequ
     while (endIdx + 1 < list.length && endIdx - i + 1 < 5) {
       const nextPart = list[endIdx + 1];
       if (nextPart.chapter !== startPart.chapter) break;
+      if (stream && nextPart.end - startPart.start > 36) break;
       const sep = /[\u3400-\u9fff]$/.test(combined) ? "\n" : " ";
       if (combined.length + sep.length + nextPart.text.length > 520) break;
       combined += sep + nextPart.text;
@@ -82,8 +83,6 @@ export function buildSpeechBatches(article: Article, first: number, batchSubsequ
   }
   return batches;
 }
-type Result = { clips: AudioParts } | { error: unknown };
-
 export interface PillPresentation {
   icon: "Volume2" | "Headphones";
   label: string;
@@ -146,10 +145,13 @@ export function agentDeepLink(hostId: string, agentId: string): string | null {
 export class Player {
   private current: Reading | null = null;
   private listeners = new Set<() => void>();
+  private sources = new Set<() => boolean>();
   private revision = 0;
   private clip?: ReturnType<ClipOutput>;
+  private progressTimer?: ReturnType<typeof setInterval>;
   private pendingNative?: Promise<void>;
-  private cache = new Map<string, Promise<Result>>();
+  private cache = new Map<string, SpeechBuffer>();
+  private streams = new Map<SpeechBuffer, () => void>();
   private prewarmed = new Set<string>();
   private defaults: Pick<Bookmark, "voice" | "speed"> = {
     voice: initialBookmark.voice,
@@ -157,8 +159,9 @@ export class Player {
   };
   private lastSave = 0;
   private loadingBookmark = false;
+  private activeBatches?: SpeechBatch[];
 
-  constructor(private client: Pick<PluginClientContext, "playAudio" | "rpc">,
+  constructor(private client: Pick<PluginClientContext, "playAudio" | "rpc" | "subscribe">,
               private output?: ClipOutput,
               private onStopAll?: () => void,
               private prepareClip?: (clip: AudioParts[number]) => void) {}
@@ -167,6 +170,25 @@ export class Player {
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
+  };
+  registerSource = (reveal: () => boolean) => {
+    this.sources.add(reveal);
+    return () => { this.sources.delete(reveal); };
+  };
+  detach = () => {
+    if (this.current && !this.current.detached) this.set({ ...this.current, detached: true });
+  };
+  follow = () => {
+    if (this.current?.detached) this.set({ ...this.current, detached: false });
+  };
+  reveal = () => {
+    for (const show of this.sources) {
+      if (show()) {
+        this.follow();
+        return true;
+      }
+    }
+    return false;
   };
   private set(next: Reading | null) {
     this.current = next;
@@ -191,44 +213,100 @@ export class Player {
   private interrupt() {
     this.revision++;
     this.loadingBookmark = false;
+    clearInterval(this.progressTimer);
+    this.progressTimer = undefined;
     this.clip?.stop();
     this.clip = undefined;
     this.onStopAll?.();
+  }
+
+  private canStream(voice: Bookmark["voice"]) {
+    return isGoogleVoiceId(voice) && typeof this.client.subscribe === "function";
+  }
+
+  private audioKey(text: string, voice: Bookmark["voice"], speed: Bookmark["speed"], docLang: DocLang) {
+    return `${this.output ? 1 : speed}:${voice}:${docLang}:${text}`;
   }
 
   private fetchAudio(
     text: string,
     voice: Bookmark["voice"],
     speed: Bookmark["speed"],
-    docLang?: DocLang,
+    docLang: DocLang,
     preferredModel?: string,
   ) {
     // Desktop adjusts playbackRate natively (supports 0.8x-3x live at 0ms), so synthesize canonical 1x audio.
     const synthSpeed: Bookmark["speed"] = this.output ? 1 : speed;
-    const key = `${synthSpeed}:${voice}:${docLang ?? ""}:${preferredModel ?? ""}:${text}`;
+    const key = this.audioKey(text, voice, speed, docLang);
     const hit = this.cache.get(key);
     if (hit) {
       this.cache.delete(key);
       this.cache.set(key, hit);
       return hit;
     }
-    const request = this.client.rpc(speakRpc, {
+    const input = {
       text,
       speed: synthSpeed,
       voice,
       shortClips: !this.output,
-      ...(docLang ? { docLang } : {}),
+      docLang,
       ...(preferredModel ? { preferredModel } : {}),
-    }).then<Result, Result>(
-      clips => ({ clips }),
-      error => {
-        if (this.cache.get(key) === request) this.cache.delete(key);
-        return { error };
-      },
-    );
-    this.cache.set(key, request);
+    };
+    const buffer = new SpeechBuffer();
+    this.cache.set(key, buffer);
     if (this.cache.size > 32) this.cache.delete(this.cache.keys().next().value!);
-    return request;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (error?: unknown) => {
+      clearTimeout(timer);
+      buffer.finish(error);
+      this.streams.delete(buffer);
+      if (buffer.error && this.cache.get(key) === buffer) this.cache.delete(key);
+    };
+    if (this.canStream(voice)) {
+      try {
+        const expire = () => {
+          handle();
+          finish(new Error("Audio stopped arriving. Check your connection and retry."));
+        };
+        const handle = this.client.subscribe(speechStream, input, clip => {
+          // Paseo re-subscribes after a mobile reconnect and replays from index zero.
+          if (buffer.finished || clip.index < buffer.clips.length) return;
+          if (clip.index !== buffer.clips.length) {
+            handle();
+            finish(new Error("Missing audio. Please retry this passage."));
+            return;
+          }
+          clearTimeout(timer);
+          timer = setTimeout(expire, streamIdleMs);
+          buffer.append([clip]);
+        }, {
+          onClosed: ({ error }) => finish(error),
+        });
+        if (!buffer.finished) {
+          timer ??= setTimeout(expire, streamIdleMs);
+          this.streams.set(buffer, () => {
+            handle();
+            finish(new Error("Reading stopped."));
+          });
+        }
+        void handle.ready.catch(finish);
+      } catch (error) {
+        finish(error);
+      }
+    } else {
+      void this.client.rpc(speakRpc, input).then(clips => {
+        buffer.append(clips);
+        finish();
+      }, finish);
+    }
+    return buffer;
+  }
+
+  private prepareAhead(buffer: SpeechBuffer, index: number, revision: number) {
+    if (!this.prepareClip || (!buffer.clips[index] && buffer.finished)) return;
+    void buffer.wait(index).then(() => {
+      if (revision === this.revision && buffer.clips[index]) this.prepareClip?.(buffer.clips[index]);
+    });
   }
 
   /** Silently warm up passages 0 & 1 on hover/press-in for free Edge/Local voices (skip metered Google voices). */
@@ -241,9 +319,7 @@ export class Player {
     if (!first) return;
     this.prewarmed.add(reply.id);
     if (this.prewarmed.size > 24) this.prewarmed.delete(this.prewarmed.values().next().value!);
-    void this.fetchAudio(first, this.defaults.voice, this.defaults.speed, docLang).then(res => {
-      if ("clips" in res && res.clips[0]) this.prepareClip?.(res.clips[0]);
-    });
+    this.prepareAhead(this.fetchAudio(first, this.defaults.voice, this.defaults.speed, docLang), 0, this.revision);
     const second = article.passages[1]?.text;
     if (second) void this.fetchAudio(second, this.defaults.voice, this.defaults.speed, docLang);
   };
@@ -251,13 +327,17 @@ export class Player {
   close = () => {
     this.save();
     this.interrupt();
+    this.activeBatches = undefined;
+    for (const cancel of this.streams.values()) cancel();
+    for (const [key, buffer] of this.cache) {
+      if (buffer.clips.some(clip => clip.fallback)) this.cache.delete(key);
+    }
     this.set(null);
   };
 
   select = async ({ agent, id, text }: Reply) => {
     this.close();
     const article = prepare(text);
-    const docLang = detectArticleLang(article);
     const base = { fraction: 0, ...this.defaults, id, agent, article };
     if (!article.seconds) {
       this.set({ ...base, phase: "error", error: "No readable text found (links and code blocks were skipped)." });
@@ -266,41 +346,39 @@ export class Player {
     const revision = this.revision;
     this.loadingBookmark = true;
     this.set({ ...base, phase: "loading" });
-    // Start synthesizing passage 0 immediately in parallel with progressRpc (zero serial wait).
-    if (article.passages[0]) {
-      void this.fetchAudio(article.passages[0].text, this.defaults.voice, this.defaults.speed, docLang);
-    }
     let saved: Bookmark = { fraction: 0, ...this.defaults };
     let warning: string | undefined;
     try {
       saved = await this.client.rpc(progressRpc, { id });
-      this.defaults = { voice: saved.voice, speed: saved.speed };
     } catch {
       warning = "Couldn't restore previous progress; starting from the beginning.";
     }
     if (revision !== this.revision) return;
+    this.defaults = { voice: saved.voice, speed: saved.speed };
     this.loadingBookmark = false;
-    this.play({ ...base, ...saved, phase: "loading", warning });
+    this.play({ ...base, ...saved, phase: "loading", warning, detached: this.current?.detached });
   };
 
   pause = () => {
     if (!this.current || !isRunning(this.current)) return;
     this.save();
     this.interrupt();
-    this.set({ ...this.current, phase: "paused" });
+    const r = this.current;
+    this.set({ ...r, phase: "paused", word: r.word ?? estimatedWord(r.article, r.fraction) });
   };
 
   toggle = () => {
     const r = this.current;
     if (!r || !r.article.seconds) return;
     if (isRunning(r)) this.pause();
-    else this.play({ ...r, fraction: r.fraction >= 1 ? 0 : r.fraction });
+    else this.play({ ...r, fraction: r.fraction >= 1 ? 0 : r.fraction, detached: false });
   };
 
   seek = (fraction: number, resume: boolean) => {
     if (!this.current || !this.current.article.seconds || !Number.isFinite(fraction)) return;
     this.interrupt();
-    const next = { ...this.current, fraction: clamp(fraction), error: undefined };
+    const next = { ...this.current, fraction: clamp(fraction), detached: false, error: undefined };
+    next.word = next.fraction < 1 ? estimatedWord(next.article, next.fraction) : undefined;
     this.set({ ...next, phase: next.fraction === 1 ? "done" : "paused" });
     this.save();
     if (resume && next.fraction < 1) this.play(next);
@@ -329,13 +407,12 @@ export class Player {
       return;
     }
     if (isRunning(r)) this.play(next);
-    else this.set(next);
+    else {
+      for (const cancel of this.streams.values()) cancel();
+      this.set(next);
+    }
     this.save();
   };
-
-  private loadBatch(r: Reading, text: string, docLang: DocLang, preferredModel?: string) {
-    return this.fetchAudio(text, r.voice, r.speed, docLang, preferredModel);
-  }
 
   private play(r: Reading) {
     this.interrupt();
@@ -343,10 +420,20 @@ export class Player {
     this.set({ ...r, phase: "loading", error: undefined });
     void this.read(r, revision).catch(error => {
       if (revision !== this.revision || !this.current) return;
-      this.cache.clear();
-      this.set({ ...this.current, phase: "error",
+      for (const cancel of this.streams.values()) cancel();
+      this.set({ ...this.current, phase: "error", word: undefined,
         error: error instanceof Error ? error.message : "Playback failed. Please try again." });
     });
+  }
+
+  private async waitForClip(buffer: SpeechBuffer, index: number, revision: number) {
+    if (!buffer.clips[index] && !buffer.finished) {
+      if (this.current && this.current.phase !== "loading") this.set({ ...this.current, phase: "loading" });
+      await buffer.wait(index);
+    }
+    if (revision !== this.revision) return;
+    if (buffer.error) throw buffer.error;
+    return buffer.clips[index];
   }
 
   private async read(r: Reading, revision: number) {
@@ -354,47 +441,36 @@ export class Player {
     const docLang = detectArticleLang(article);
     const first = locate(article, r.fraction);
     const isGoogleVoice = isGoogleVoiceId(r.voice);
-    const batches = buildSpeechBatches(article, first, isGoogleVoice);
-    const lookahead = isGoogleVoice ? 1 : 5;
+    const streaming = this.canStream(r.voice);
+    // Reuse a buffered group on drag. For a cold seek, begin at the requested
+    // paragraph rather than synthesizing the earlier paragraphs in its group.
+    const previous = streaming ? this.activeBatches?.filter(batch => batch.lastIndex >= first) : undefined;
+    const keyOf = (batch: SpeechBatch) => this.audioKey(batch.text, r.voice, r.speed, docLang);
+    const reusable = previous?.[0] && previous[0].start <= article.passages[first].start &&
+      this.cache.has(keyOf(previous[0]));
+    const batches = reusable ? previous : buildSpeechBatches(article, first, isGoogleVoice, streaming);
+    if (streaming && !reusable) this.activeBatches = batches;
     let lockedModel: string | undefined;
+    const load = (index: number) => this.fetchAudio(batches[index].text, r.voice, r.speed, docLang, lockedModel);
+    const keep = batches.slice(0, 2).map(batch => this.cache.get(keyOf(batch)));
+    for (const [buffer, cancel] of this.streams) if (!keep.includes(buffer)) cancel();
+    let next = load(0);
 
     for (let bi = 0; bi < batches.length; bi++) {
       const batch = batches[bi];
-      // For Google HD, wait for batch 0 to resolve its active model before prefetching batch 1 so the entire reply locks to one model.
-      const pending = this.loadBatch(r, batch.text, docLang, lockedModel);
+      const buffer = next;
       if (!isGoogleVoice) {
-        for (let look = 1; look <= lookahead && bi + look < batches.length; look++) {
-          const nextReq = this.loadBatch(r, batches[bi + look].text, docLang, lockedModel);
-          if (look === 1 && this.prepareClip) {
-            void nextReq.then(res => {
-              if (revision === this.revision && "clips" in res && res.clips[0]) {
-                this.prepareClip?.(res.clips[0]);
-              }
-            });
-          }
-        }
+        for (let j = bi + 1; j < Math.min(bi + 6, batches.length); j++) load(j);
       }
-      const result = await pending;
-      if (revision !== this.revision) return;
-      if ("error" in result) throw result.error;
-      const { clips } = result;
-      const returnedModel = clips.find(c => c.model)?.model;
-      if (isGoogleVoice && returnedModel && !lockedModel) {
-        lockedModel = returnedModel;
+      const head = await this.waitForClip(buffer, 0, revision);
+      if (!head || revision !== this.revision) return;
+      lockedModel ??= head.model;
+      if (bi + 1 < batches.length) {
+        next = load(bi + 1);
+        this.prepareAhead(next, 0, revision);
       }
-      // Now that batch bi is ready (and lockedModel is known), prefetch the next batch while batch bi plays!
-      if (isGoogleVoice && bi + 1 < batches.length) {
-        const nextReq = this.loadBatch(r, batches[bi + 1].text, docLang, lockedModel);
-        if (this.prepareClip) {
-          void nextReq.then(res => {
-            if (revision === this.revision && "clips" in res && res.clips[0]) {
-              this.prepareClip?.(res.clips[0]);
-            }
-          });
-        }
-      }
-      const fallbackClip = clips.find(c => c.fallback);
-      const activeProvider = clips.find(c => c.provider)?.provider;
+      const fallbackClip = head.fallback ? head : undefined;
+      const activeProvider = head.provider;
       if (this.current) {
         const fallbackMsg =
           fallbackClip?.fallbackReason || "Network unavailable — switched to Kokoro Offline voice.";
@@ -409,14 +485,26 @@ export class Player {
           this.set({ ...this.current, warning: nextWarning, provider: nextProvider });
         }
       }
-      const duration = clips.reduce((sum, c) => sum + c.seconds, 0);
-      const scale = (batch.end - batch.start) / duration;
-      const seek = bi === 0 ? Math.max(0, (article.seconds * r.fraction - batch.start) / scale) : 0;
+      const span = batch.end - batch.start;
+      const align = head.words?.length
+        ? alignWords(article, locate(article, batch.start / article.seconds), batch.lastIndex)
+        : undefined;
+      const target = bi === 0 ? clamp((article.seconds * r.fraction - batch.start) / span) : 0;
+      // Wait for the target, not for the whole passage. If the voice finishes
+      // earlier than estimated, use the measured duration before discarding clips.
+      while (!buffer.finished && buffer.seconds <= target * span) {
+        await this.waitForClip(buffer, buffer.clips.length, revision);
+        if (revision !== this.revision) return;
+      }
+      const seek = target * (buffer.finished ? buffer.seconds : span);
       let elapsed = 0;
-      for (let ci = 0; ci < clips.length; ci++) {
-        const clip = clips[ci];
+      for (let ci = 0; ; ci++) {
+        const clip = ci === 0 ? head : await this.waitForClip(buffer, ci, revision);
+        if (revision !== this.revision) return;
+        if (!clip) break;
+        const cues = clip.words && align?.(clip.words);
         if (elapsed + clip.seconds <= seek) { elapsed += clip.seconds; continue; }
-        if (this.prepareClip && ci + 1 < clips.length) this.prepareClip(clips[ci + 1]);
+        this.prepareAhead(buffer, ci + 1, revision);
         if (this.pendingNative) await this.pendingNative;
         if (revision !== this.revision) return;
         const start = Date.now();
@@ -428,17 +516,27 @@ export class Player {
         };
         this.clip = playback;
         if (!this.output) this.pendingNative = playback.done.then(() => {}, () => {});
+        let lastTick = -Infinity;
         const tick = () => {
           if (revision !== this.revision || !this.current) return;
-          const at = Math.max(seek, elapsed + Math.min(clip.seconds, playback.position()));
-          this.set({ ...this.current, phase: "playing", fraction: clamp((batch.start + at * scale) / article.seconds) });
+          const position = Math.min(clip.seconds, playback.position());
+          const at = Math.max(seek, elapsed + position);
+          const duration = buffer.finished ? buffer.seconds : Math.max(span, buffer.seconds + 1);
+          const fraction = Math.max(this.current.fraction, clamp((batch.start + span * at / duration) / article.seconds));
+          const word = (cues && timedWord(cues, position)) ?? estimatedWord(article, fraction);
+          if (word === this.current.word && position - lastTick < 0.12) return;
+          lastTick = position;
+          this.set({ ...this.current, phase: "playing", fraction, word });
         };
         tick();
-        const timer = setInterval(tick, 125);
+        const timer = this.progressTimer = setInterval(tick, 40);
         try {
           await playback.done;
         } finally {
-          clearInterval(timer);
+          if (this.progressTimer === timer) {
+            clearInterval(timer);
+            this.progressTimer = undefined;
+          }
         }
         if (revision !== this.revision) return;
         this.clip = undefined;
@@ -448,7 +546,7 @@ export class Player {
       if (revision !== this.revision || !this.current) return;
       const done = bi === batches.length - 1;
       if (done) {
-        this.set({ ...this.current, fraction: 1, phase: "done" });
+        this.set({ ...this.current, fraction: 1, phase: "done", word: undefined, detached: false });
       } else {
         this.set({ ...this.current, fraction: batch.end / article.seconds });
       }

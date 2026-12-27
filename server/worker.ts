@@ -1,7 +1,7 @@
 // The plugin host bundles TypeScript, not Python files. Only this fixed program goes on
 // the command line; text is always passed as JSON on stdin, never as executable input.
 export const worker = String.raw`
-import asyncio, base64, io, json, os, re, sys, threading, time, wave
+import asyncio, base64, inspect, io, json, os, re, sys, threading, time, wave
 from pathlib import Path
 
 try:
@@ -10,6 +10,9 @@ try:
 except Exception:
     aiohttp = None
     edge_tts = None
+
+# Older edge-tts versions emit word events without a boundary option.
+edge_timing = {"boundary": "WordBoundary"} if edge_tts and "boundary" in inspect.signature(edge_tts.Communicate).parameters else {}
 
 # Pre-import native extension DLLs on the main thread before any worker threads start;
 # lazy-importing numpy/OpenBLAS inside asyncio.to_thread can deadlock Windows DllMain.
@@ -231,7 +234,7 @@ def split_mobile_phrases(text: str) -> list[str]:
     min_buf = 12 if limit == 36 else 40
     if len(text) <= limit:
         return [text]
-    raw_parts = [p for p in re.findall(r"[^\n]*?(?:[。！？!?；;，,、：:]|\.(?=\s|$))|[^\n]+$", text) if p]
+    raw_parts = re.findall(r".+?(?:[。！？!?；;，,、：:]|\.(?=\s|$)|\n|$)", text, re.S)
     phrases: list[str] = []
     buf = ""
     for piece in raw_parts:
@@ -396,14 +399,93 @@ def get_gemini_sem():
         gemini_sem = asyncio.Semaphore(3)
     return gemini_sem
 
-async def _gemini_call_model(text: str, voice_label: str, model: str, api_key: str, vertex: bool = False) -> dict:
+async def gemini_audio_frames(resp):
+    # Audio events can exceed aiohttp's line limit and span multiple TCP reads.
+    pending = bytearray()
+    async for block in resp.content.iter_chunked(32768):
+        pending.extend(block)
+        while (end := pending.find(b"\n")) >= 0:
+            line = pending[:end].strip()
+            del pending[:end+1]
+            if not line.startswith(b"data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == b"[DONE]":
+                return
+            event = json.loads(payload)
+            if "error" in event:
+                raise RuntimeError("Gemini speech stream failed.")
+            for candidate in event.get("candidates", []):
+                for part in candidate.get("content", {}).get("parts", []):
+                    inline = part.get("inlineData")
+                    if not inline or not inline.get("data"):
+                        continue
+                    raw = base64.b64decode(inline["data"], validate=True)
+                    if raw[:4] == b"RIFF":
+                        with wave.open(io.BytesIO(raw), "rb") as wav:
+                            if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) != (1, 2, 24000):
+                                raise ValueError("Unexpected Gemini audio format.")
+                            raw = wav.readframes(wav.getnframes())
+                    elif not re.match(r"audio/(?:L16|pcm)\b", inline.get("mimeType", ""), re.I):
+                        raise ValueError("Unexpected Gemini audio format.")
+                    yield raw
+                reason = candidate.get("finishReason")
+                if reason == "STOP":
+                    return
+                if reason:
+                    raise RuntimeError("Gemini did not finish this passage.")
+    raise RuntimeError("Gemini speech stream ended early.")
+
+def pcm_cut(pcm: bytearray, limit: int) -> int:
+    # Prefer a quiet 10ms interval over cutting a word. Keep all samples, including silence.
+    if np is None:
+        return limit
+    start = limit // 2
+    samples = np.frombuffer(pcm, dtype="<i2", count=(limit - start) // 2, offset=start)
+    energy = np.abs(samples.astype(np.float32).reshape(-1, 240)).mean(axis=1)
+    return limit - int(np.argmin(energy[::-1])) * 480 - 240
+
+def cut_gemini_clips(pcm: bytearray, provider: dict, mobile: bool, final: bool, buffered: float):
+    def clip(raw):
+        wav, duration = wav_from_pcm_or_wav(bytes(raw), "audio/L16;rate=24000")
+        return {**provider, "mimeType": "audio/wav", "seconds": duration,
+                "base64": base64.b64encode(wav).decode("ascii")}
+
+    # At 24 kHz mono, 48,000 bytes play for one second. Grow desktop clips only
+    # once enough audio has been delivered to cover the next network read.
+    while True:
+        limit = 67200 if not buffered else 96000
+        if not mobile and buffered >= 4:
+            limit = 192000 if buffered < 10 else 384000
+        if len(pcm) < limit + 4800:
+            break
+        cut = pcm_cut(pcm, limit)
+        yield clip(pcm[:cut])
+        del pcm[:cut]
+        buffered += cut / 48000
+    if final:
+        if len(pcm) < 2 or len(pcm) % 2:
+            raise ValueError("Invalid Gemini audio length.")
+        yield clip(pcm)
+
+async def stream_gemini_clips(resp, provider: dict, emit, mobile: bool) -> list[dict]:
+    pcm = bytearray()
+    buffered = 0
+    async for frame in gemini_audio_frames(resp):
+        pcm.extend(frame)
+        for clip in cut_gemini_clips(pcm, provider, mobile, False, buffered):
+            emit([clip])
+            buffered += clip["seconds"]
+    return list(cut_gemini_clips(pcm, provider, mobile, True, buffered))
+
+async def _gemini_call_model(text: str, voice_label: str, model: str, api_key: str,
+                             vertex: bool = False, emit=None, mobile: bool = False) -> list[dict]:
     session = await get_google_session()
     safe_model = re.sub(r"[^A-Za-z0-9._-]", "", model or "gemini-3.8-flash-tts")
-    url = (
-        f"https://aiplatform.googleapis.com/v1/publishers/google/models/{safe_model}:generateContent"
-        if vertex
-        else f"https://generativelanguage.googleapis.com/v1beta/models/{safe_model}:generateContent"
-    )
+    base = ("https://aiplatform.googleapis.com/v1/publishers/google/models/" if vertex
+            else "https://generativelanguage.googleapis.com/v1beta/models/")
+    streaming = emit is not None and not vertex
+    url = base + safe_model + (":streamGenerateContent?alt=sse" if streaming else ":generateContent")
     headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
     part_obj: dict = {"text": text}
     if safe_model.startswith("gemini-3.8"):
@@ -425,8 +507,13 @@ async def _gemini_call_model(text: str, voice_label: str, model: str, api_key: s
             },
         },
     }
+    tag = "Vertex Gemini TTS" if vertex else "Gemini TTS"
+    provider = {"provider": f"{tag} ({safe_model} / {voice_label})", "model": safe_model}
+    timeout = aiohttp.ClientTimeout(total=60 if streaming else 22, sock_read=8 if streaming else None)
     async with get_gemini_sem():
-        async with session.post(url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=22)) as resp:
+        async with session.post(url, json=payload, headers=headers, timeout=timeout) as resp:
+            if streaming and resp.status == 200:
+                return await stream_gemini_clips(resp, provider, emit, mobile)
             body = await resp.text()
             if resp.status != 200:
                 detail = body[:240]
@@ -452,16 +539,19 @@ async def _gemini_call_model(text: str, voice_label: str, model: str, api_key: s
             wav_bytes, dur = wav_from_pcm_or_wav(raw, inline.get("mimeType", ""))
             if dur <= 0.05:
                 raise ValueError("invalid_gemini_wav")
-            tag = "Vertex Gemini TTS" if vertex else "Gemini TTS"
-            return {
+            if mobile:
+                with wave.open(io.BytesIO(wav_bytes), "rb") as wav:
+                    pcm = bytearray(wav.readframes(wav.getnframes()))
+                return list(cut_gemini_clips(pcm, provider, True, True, 0))
+            return [{
                 "base64": base64.b64encode(wav_bytes).decode("ascii"),
                 "seconds": round(dur, 4),
                 "mimeType": "audio/wav",
-                "provider": f"{tag} ({safe_model} / {voice_label})",
-                "model": safe_model,
-            }
+                **provider,
+            }]
 
-async def _gemini_one_clip(text: str, voice_label: str, model: str, api_key: str, vertex: bool = False) -> dict:
+async def _gemini_one_clip(text: str, voice_label: str, model: str, api_key: str,
+                           vertex: bool = False, emit=None, mobile: bool = False) -> list[dict]:
     preferred = model or "gemini-3.8-flash-tts"
     key_prefix = f"{'vx' if vertex else 'ai'}:{api_key[-6:]}"
     order = [preferred] + [m for m in GEMINI_MODEL_POOL if m != preferred]
@@ -472,7 +562,7 @@ async def _gemini_one_clip(text: str, voice_label: str, model: str, api_key: str
     last_err = None
     for idx, candidate in enumerate(candidates):
         try:
-            return await _gemini_call_model(text, voice_label, candidate, api_key, vertex=vertex)
+            return await _gemini_call_model(text, voice_label, candidate, api_key, vertex, emit, mobile)
         except Exception as exc:
             last_err = exc
             status = getattr(exc, "http_status", None)
@@ -485,31 +575,26 @@ async def _gemini_one_clip(text: str, voice_label: str, model: str, api_key: str
             raise
     raise last_err if last_err else RuntimeError("Gemini TTS failed.")
 
-async def render_gemini(req: dict, api_key: str, model: str, vertex: bool = False) -> list[dict]:
+async def render_gemini(req: dict, api_key: str, model: str, vertex: bool = False, emit=None) -> list[dict]:
     raw_text = req["text"].strip()
     lang = req.get("docLang") or classify_language(raw_text)
     text = prepare_speech_text(raw_text, lang)
     voice_label = GOOGLE_VOICES[req["voice"]]
     chosen_model = req.get("preferredModel") or model
-    if req.get("shortClips"):
-        phrases = split_mobile_phrases(text)
-        if len(phrases) > 1:
-            out = []
-            for p in phrases:
-                clip = await _gemini_one_clip(p, voice_label, chosen_model, api_key, vertex=vertex)
-                chosen_model = clip.get("model") or chosen_model
-                out.append(clip)
-            return out
-    return [await _gemini_one_clip(text, voice_label, chosen_model, api_key, vertex=vertex)]
+    return await _gemini_one_clip(text, voice_label, chosen_model, api_key, vertex, emit, req.get("shortClips", False))
 
 async def _edge_stream_once(text: str, voice_name: str, rate_str: str, connector) -> dict:
     comm = edge_tts.Communicate(
-        text, voice=voice_name, rate=rate_str, connector=connector
+        text, voice=voice_name, rate=rate_str, connector=connector, **edge_timing
     )
-    chunks = []
+    chunks, words = [], []
     async for msg in comm.stream():
         if msg["type"] == "audio":
             chunks.append(msg["data"])
+        elif msg["type"] == "WordBoundary" and msg.get("text"):
+            # Edge reports clip-relative times in 100 ns ticks.
+            words.append({"text": msg["text"], "start": msg["offset"] / 10_000_000,
+                          "duration": msg["duration"] / 10_000_000})
     raw = b"".join(chunks)
     dur = mp3_duration_seconds(raw)
     if not raw or dur <= 0.05:
@@ -518,6 +603,7 @@ async def _edge_stream_once(text: str, voice_name: str, rate_str: str, connector
         "base64": base64.b64encode(raw).decode("ascii"),
         "seconds": round(dur, 4),
         "mimeType": "audio/mpeg",
+        "words": words,
     }
 
 async def edge_one_clip(text: str, voice_name: str, rate_str: str) -> dict:
@@ -816,6 +902,13 @@ async def handle_request(envelope: dict):
         return
     req_id = envelope.get("reqId")
     req = envelope.get("input", envelope)
+    started = False
+    def emit(clips):
+        nonlocal started
+        started = True
+        send_response({"reqId": req_id, "parts": clips, "partial": True})
+
+    stream = emit if envelope.get("stream") else None
     voice = req.get("voice", "ava")
     strict = bool(req.get("strict"))
     try:
@@ -829,14 +922,18 @@ async def handle_request(envelope: dict):
             # 1. If user saved a Vertex AI Auth Key (AQ. bound to Agent Platform API in GCP), use $300-credit Vertex Gemini TTS first!
             if gcp_key.startswith("AQ."):
                 try:
-                    parts = await asyncio.wait_for(render_gemini(req, gcp_key, gem_model, vertex=True), timeout=22.0)
+                    parts = await asyncio.wait_for(render_gemini(req, gcp_key, gem_model, vertex=True, emit=stream), timeout=22.0)
                 except Exception as exc:
+                    if started:
+                        raise
                     last_google_err = exc
             # 2. Next prefer direct Gemini TTS API (3.8 -> 3.8-lite -> 3.1 -> 2.5-flash -> 2.5-pro, true human LLM prosody).
             if parts is None and gem_key:
                 try:
-                    parts = await asyncio.wait_for(render_gemini(req, gem_key, gem_model, vertex=False), timeout=22.0)
+                    parts = await asyncio.wait_for(render_gemini(req, gem_key, gem_model, vertex=False, emit=stream), timeout=60.0 if stream else 22.0)
                 except Exception as exc:
+                    if started:
+                        raise
                     last_google_err = exc
             # 3. For English-dominant documents, Google Cloud Chirp 3: HD (24kHz lossless WAV, 1M free chars/mo) is crisp and consistent;
             #    for Chinese-dominant documents, never switch mid-reply to English/Mandarin Chirp 3 HD — fall back cleanly to one native Edge voice.
@@ -891,7 +988,7 @@ async def handle_request(envelope: dict):
 
 async def main():
     loop = asyncio.get_running_loop()
-    tasks = set()
+    tasks = {}
     sem = asyncio.Semaphore(10)
 
     async def bounded(envelope):
@@ -915,12 +1012,18 @@ async def main():
         if "config" in envelope and isinstance(envelope["config"], dict):
             await handle_request(envelope)
             continue
+        if "cancel" in envelope:
+            task = tasks.get(envelope["cancel"])
+            if task:
+                task.cancel()
+            continue
         task = asyncio.create_task(bounded(envelope))
-        tasks.add(task)
-        task.add_done_callback(tasks.discard)
+        key = envelope.get("reqId", task)
+        tasks[key] = task
+        task.add_done_callback(lambda _, key=key: tasks.pop(key, None))
 
     if tasks:
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*tasks.values(), return_exceptions=True)
     if edge_connector is not None:
         await edge_connector.close()
     if google_session is not None and not google_session.closed:

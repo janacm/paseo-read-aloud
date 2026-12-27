@@ -1,8 +1,18 @@
 # Paseo Read Aloud
 
-Audiobook-style text-to-speech reader for Paseo agent replies — with live seek-bar text preview, `±15s` skip, live `0.8×–3×` speed, Markdown **Chapters** TOC, per-reply resume bookmarks, cross-chat **Now Playing** controls, Google Gemini/Chirp HD voices, free Microsoft Edge Neural voices, and local offline Kokoro TTS.
+Listen to a Paseo reply and follow the narration in the original text. **Read aloud** highlights the sentence and the current English word or Chinese character. The player shows the same word, even when you open it from another chat.
 
-Related Paseo workflow discussion: [getpaseo/paseo#14435](https://github.com/getpaseo/paseo/discussions/14435)
+[中文说明](OVERVIEW.zh-CN.md) · [Install](#install) · [Paseo discussion](https://github.com/getpaseo/paseo/discussions/14435)
+
+![The same word highlighted in the original reply and the player, with a compact progress bar below](assets/read-along.png)
+
+## Following a long reply
+
+On desktop and supported browsers, the text moves up a few lines when the highlighted line reaches about two-thirds of the chat. The progress bar above the composer stays visible. Switch away and come back while following, and the reader brings the current line into view again.
+
+Scroll away to read another paragraph without interrupting the audio. Click the **subtitle** or **Back to reading** to return without seeking. Following also resumes when you press Play, seek, or the narration catches up to text you scrolled ahead to. Pausing keeps the current word highlighted.
+
+On iOS and Android, or if the original reply isn't loaded, tap the subtitle to open **Read along** with the surrounding text. Edge supplies word timings. Timing within a Chinese word and for voices without timestamps is approximate.
 
 ## Screenshots
 
@@ -24,7 +34,7 @@ Related Paseo workflow discussion: [getpaseo/paseo#14435](https://github.com/get
 
 ## Prerequisites (on the Paseo daemon host)
 
-Python 3 with `edge-tts` and `aiohttp`:
+Python 3.10 or later with `edge-tts` and `aiohttp`:
 
 ```bash
 pip install edge-tts aiohttp
@@ -34,11 +44,13 @@ pip install edge-tts aiohttp
 
 ## Install
 
+For the version with synchronized highlighting and automatic scrolling, install the Git tag:
+
 ```bash
-paseo plugin add git:https://github.com/steven203011/paseo-read-aloud.git
+paseo plugin add git:https://github.com/steven203011/paseo-read-aloud.git --ref v1.1.0
 ```
 
-Or install from the Paseo Plugin Registry once listed:
+Or use the latest version approved by the Paseo registry, which may lag behind GitHub:
 
 ```bash
 paseo plugin add steven203011/read-aloud
@@ -51,6 +63,8 @@ paseo plugin add steven203011/read-aloud
 3. Click **Save**, then click **Test Aoede** to audition and set it as your default voice.
 
 ## Development
+
+Use Node.js 22 or later and Python 3.10 or later with the online voice dependencies above.
 
 ```bash
 npm install

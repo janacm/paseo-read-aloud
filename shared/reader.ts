@@ -1,4 +1,4 @@
-import { defineRpc, defineSettings } from "@getpaseo/plugin";
+import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const voices = {
@@ -101,6 +101,11 @@ export const progressRpc = defineRpc({
 export const audio = z.array(z.object({
   base64: z.string().min(1),
   seconds: z.number().positive(),
+  words: z.array(z.object({
+    text: z.string().min(1),
+    start: z.number().nonnegative(),
+    duration: z.number().nonnegative(),
+  })).optional(),
   mimeType: z.enum(["audio/mpeg", "audio/wav"]).default("audio/wav"),
   fallback: z.boolean().optional(),
   fallbackReason: z.string().optional(),
@@ -119,3 +124,47 @@ export const speakRpc = defineRpc({
   }),
   output: audio,
 });
+
+export const speechStream = defineSubscription({
+  name: "reader.speech-stream",
+  input: speakRpc.input,
+  event: audio.element.extend({ index: z.number().int().nonnegative() }),
+});
+
+// A reader can join mid-synthesis, replay a buffered clip, or wait for the next one.
+export class SpeechBuffer {
+  readonly clips: AudioParts = [];
+  seconds = 0;
+  finished = false;
+  error?: Error;
+  private listeners = new Set<() => void>();
+
+  append(parts: AudioParts) {
+    if (this.finished) return;
+    for (const part of parts) {
+      this.clips.push(part);
+      this.seconds += part.seconds;
+    }
+    this.notify();
+  }
+
+  finish(error?: unknown) {
+    if (this.finished) return;
+    this.finished = true;
+    if (error || !this.clips.length) {
+      this.error = error instanceof Error ? error : new Error("Speech service returned no audio.");
+    }
+    this.notify();
+  }
+
+  private notify() {
+    for (const resolve of this.listeners) resolve();
+    this.listeners.clear();
+  }
+
+  async wait(index = Infinity) {
+    while (!this.finished && !this.clips[index]) {
+      await new Promise<void>(resolve => this.listeners.add(resolve));
+    }
+  }
+}

@@ -49,10 +49,10 @@ function value(cell: string) {
 
 // Estimate a stable length from speech, not Markdown bytes. Learning a clip's real
 // duration must not move the rest of the seek bar underneath the listener's finger.
-function estimate(text: string) {
+export function speechUnits(text: string) {
   const units = text.replace(/[A-Za-z]+/g, (word) =>
     "字".repeat(/^[A-Z]+$/.test(word) ? word.length : Math.ceil(word.length / 3)));
-  return Math.max(0.5, units.replace(/\s/g, "").length * 0.22);
+  return units.replace(/\s/g, "").length;
 }
 
 const ENGLISH_ABBREVIATIONS = new Set([
@@ -62,7 +62,7 @@ const ENGLISH_ABBREVIATIONS = new Set([
   "jan.", "feb.", "mar.", "apr.", "jun.", "jul.", "aug.", "sep.", "sept.", "oct.", "nov.", "dec.",
 ]);
 
-function isAbbreviationToken(token: string) {
+export function isAbbreviationToken(token: string) {
   const lower = token.toLowerCase().replace(/^["'(“‘]+|["')”’]+$/g, "");
   return ENGLISH_ABBREVIATIONS.has(lower) || /^(?:[a-z]\.){1,4}$/.test(lower);
 }
@@ -138,7 +138,7 @@ export function prepare(markdown: string): Article {
 
     for (const chunk of chunks) {
       const start = seconds;
-      seconds += estimate(chunk);
+      seconds += Math.max(0.5, speechUnits(chunk) * 0.22);
       passages.push({ text: chunk, start, end: seconds, chapter: chapters.length - 1 });
     }
   }
