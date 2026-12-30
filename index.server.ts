@@ -60,6 +60,7 @@ type VoiceSettingsValues = {
   preprocessModel?: string;
   preprocessDisableThinking?: boolean;
   preprocessGeminiModel?: string;
+  preprocessGeminiApiKey?: string;
   preprocessPaseoProvider?: string;
   preprocessPaseoModel?: string;
   preprocessPaseoThinking?: string;
@@ -135,7 +136,9 @@ export default function contribute(server: PluginServerContext) {
   const dir = join(home, "read-aloud");
   const file = join(dir, "progress.json");
   const speech = new Speech(join(home, "models", "local-speech"));
-  const preprocessor = new Preprocessor(join(dir, "rewrites.json"));
+  const preprocessor = new Preprocessor(join(dir, "rewrites.json"), {
+    helperDir: join(dir, "helper-workdir"),
+  });
 
   const applyEnvAndSettings = (values?: VoiceSettingsValues) => {
     const geminiApiKey = values?.geminiApiKey?.trim() || process.env.GEMINI_API_KEY?.trim() || "";
@@ -151,6 +154,7 @@ export default function contribute(server: PluginServerContext) {
       baseUrl: values?.preprocessBaseUrl ?? "",
       apiKey: values?.preprocessApiKey ?? "",
       geminiApiKey,
+      preprocessGeminiApiKey: values?.preprocessGeminiApiKey ?? "",
       model: values?.preprocessModel ?? "",
       disableThinking: values?.preprocessDisableThinking ?? true,
       geminiModel: values?.preprocessGeminiModel ?? "gemini-2.5-flash-lite",

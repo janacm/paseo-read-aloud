@@ -69,7 +69,7 @@ paseo plugin add steven203011/read-aloud
 2. Set **Pre-process mode** to **Smart** (rewrites replies with code blocks, tables, math, long URLs, or file paths) or **Always**.
 3. Pick a provider:
    - **OpenAI-compatible endpoint**: set **Base URL** (e.g. `https://integrate.api.nvidia.com/v1` or `http://127.0.0.1:11434/v1`), **Model** (e.g. `nvidia/nemotron-3.5-super-vl-120b-a12b`), and optional **API key** (`NVIDIA_API_KEY` and `OPENAI_API_KEY` are used as environment fallbacks only for their matching official hosts; loopback endpoints need no key).
-   - **Gemini API**: reuses your saved Gemini API key (or `GEMINI_API_KEY`) with `gemini-2.5-flash-lite` by default.
+   - **Gemini API**: reuses your saved Gemini API key (or `GEMINI_API_KEY` / `GOOGLE_API_KEY`), with an optional separate key override, using `gemini-2.5-flash-lite` by default.
    - **Paseo Provider**: pick any available Paseo provider and model to run a temporary background helper agent with no separate API key.
 4. Click **Save**, then **Test rewrite** to verify. Inside any reply's player, tap **Spoken** / **Original** to switch modes.
 

@@ -1,7 +1,7 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -17,6 +17,8 @@ const REQUEST_TIMEOUT_MS = 24_000;
 const MAX_CACHE_ENTRIES = 120;
 const MAX_CACHE_TEXT_BYTES = 100_000;
 const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash-lite";
+const PASEO_NO_TOOLS_DIRECTIVE =
+  "Do not use tools, read or write files, or run commands. Reply directly with the rewritten script only.";
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
 export interface PreprocessConfig {
@@ -25,6 +27,7 @@ export interface PreprocessConfig {
   baseUrl: string;
   apiKey: string;
   geminiApiKey: string;
+  preprocessGeminiApiKey: string;
   model: string;
   disableThinking: boolean;
   geminiModel: string;
@@ -34,13 +37,16 @@ export interface PreprocessConfig {
   prompt: string;
 }
 
-export type PaseoAgentCreator = Pick<PluginHandlerContext["paseo"], "agents">;
+export type PaseoAgentCreator = Pick<PluginHandlerContext["paseo"], "agents"> & {
+  workspaces?: Pick<PluginHandlerContext["paseo"]["workspaces"], "archive">;
+};
 
 export interface PreprocessDeps {
   fetch?: typeof fetch;
   env?: NodeJS.ProcessEnv;
   paseo?: PaseoAgentCreator;
   timeoutMs?: number;
+  helperDir?: string;
 }
 
 export const defaultPreprocessConfig: PreprocessConfig = {
@@ -49,6 +55,7 @@ export const defaultPreprocessConfig: PreprocessConfig = {
   baseUrl: "",
   apiKey: "",
   geminiApiKey: "",
+  preprocessGeminiApiKey: "",
   model: "",
   disableThinking: true,
   geminiModel: DEFAULT_GEMINI_MODEL,
@@ -121,9 +128,10 @@ function resolveOpenAiApiKey(
 
 function resolveGeminiApiKey(config: PreprocessConfig, env: NodeJS.ProcessEnv): string {
   return (
-    config.apiKey.trim() ||
+    config.preprocessGeminiApiKey.trim() ||
     config.geminiApiKey.trim() ||
     env.GEMINI_API_KEY?.trim() ||
+    env.GOOGLE_API_KEY?.trim() ||
     ""
   );
 }
@@ -270,7 +278,7 @@ export async function rewriteWithGemini(
     if (
       config.disableThinking &&
       response.status === 400 &&
-      /thinkingConfig|thinkingBudget|Unknown name/i.test(firstDetail)
+      /thinking[_-]?config|thinking[_-]?budget|Unknown name/i.test(firstDetail)
     ) {
       response = await send(false);
       if (!response.ok) {
@@ -320,7 +328,9 @@ export async function rewriteWithPaseoProvider(
   const model = config.paseoModel.trim();
   const thinking = config.paseoThinking.trim();
   const providerSpec = model ? `${provider}/${model}` : provider;
-  const cwd = await mkdtemp(join(tmpdir(), "paseo-read-aloud-preprocess-"));
+  // Reuse one stable empty directory so Paseo does not create a new dead project entry per rewrite.
+  const cwd = deps.helperDir || join(tmpdir(), "paseo-read-aloud-preprocess");
+  await mkdir(cwd, { recursive: true });
   let handle: Awaited<ReturnType<PaseoAgentCreator["agents"]["create"]>> | null = null;
 
   try {
@@ -332,7 +342,13 @@ export async function rewriteWithPaseoProvider(
       metadata: { "paseo-read-aloud.preprocessor": true },
       config: {
         provider: providerSpec,
-        systemPrompt: effectivePrompt(config.prompt),
+        systemPrompt: `${effectivePrompt(config.prompt)}\n\n${PASEO_NO_TOOLS_DIRECTIVE}`,
+        toolPolicy: {
+          preapproved: [],
+          unmatched: "deny",
+          denyMessage:
+            "Tools are disabled for speech rewriting. Reply directly with the rewritten spoken text only.",
+        },
         ...(thinking ? { thinkingOptionId: thinking } : {}),
       },
       prompt: text,
@@ -347,8 +363,13 @@ export async function rewriteWithPaseoProvider(
     }
     return { text: cleaned, model: providerSpec };
   } finally {
-    if (handle) await handle.archive().catch(() => {});
-    await rm(cwd, { recursive: true, force: true }).catch(() => {});
+    if (handle) {
+      await handle.archive().catch(() => {});
+      const workspaceId = handle.workspaceId;
+      if (workspaceId && paseo.workspaces) {
+        await paseo.workspaces.archive(workspaceId).catch(() => {});
+      }
+    }
   }
 }
 
@@ -366,7 +387,12 @@ export class Preprocessor {
 
   constructor(
     private readonly cacheFile: string,
-    private readonly deps: { fetch?: typeof fetch; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
+    private readonly deps: {
+      fetch?: typeof fetch;
+      env?: NodeJS.ProcessEnv;
+      timeoutMs?: number;
+      helperDir?: string;
+    } = {},
   ) {}
 
   configure(next: Partial<PreprocessConfig>) {
@@ -376,6 +402,9 @@ export class Preprocessor {
       baseUrl: (next.baseUrl ?? this.config.baseUrl).trim(),
       apiKey: (next.apiKey ?? this.config.apiKey).trim(),
       geminiApiKey: (next.geminiApiKey ?? this.config.geminiApiKey).trim(),
+      preprocessGeminiApiKey: (
+        next.preprocessGeminiApiKey ?? this.config.preprocessGeminiApiKey
+      ).trim(),
       model: (next.model ?? this.config.model).trim(),
       disableThinking: next.disableThinking ?? this.config.disableThinking,
       geminiModel: (next.geminiModel ?? this.config.geminiModel).trim() || DEFAULT_GEMINI_MODEL,
@@ -532,6 +561,7 @@ export class Preprocessor {
         fetch: this.deps.fetch,
         env: this.deps.env,
         timeoutMs: this.deps.timeoutMs,
+        helperDir: this.deps.helperDir ?? join(dirname(this.cacheFile), "helper-workdir"),
         paseo: context.paseo,
       };
       try {

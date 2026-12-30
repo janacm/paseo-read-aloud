@@ -1402,44 +1402,55 @@ test("Preprocessor Gemini sends header auth, filters thought parts, and retries 
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
       },
-      env: {},
+      env: { GOOGLE_API_KEY: "env-google-key" },
     });
     pp.configure({
       mode: "always",
       provider: "gemini",
-      geminiApiKey: "gm-secret-key",
+      apiKey: "nvapi-must-not-leak-to-gemini",
+      geminiApiKey: "",
+      preprocessGeminiApiKey: "",
       geminiModel: "gemini-2.5-flash-lite",
       disableThinking: true,
     });
-    assert.equal(pp.status().configured, true);
-    const res = await pp.preprocess({ id: "g1", text: "Some markdown." });
-    assert.equal(res.rewritten, true);
-    assert.equal(res.text, "Spoken Gemini script.");
+    assert.equal(pp.status().configured, true, "GOOGLE_API_KEY should satisfy Gemini config");
+    const envRes = await pp.preprocess({ id: "g-env", text: "Env fallback markdown." });
+    assert.equal(envRes.rewritten, true);
+    assert.equal(calls[0].headers["x-goog-api-key"], "env-google-key", "OpenAI/NVIDIA apiKey must never be sent to Gemini");
     assert.equal(calls.length, 2);
     assert.equal(calls[0].redirect, "error");
-    assert.equal(calls[0].url.includes("gm-secret-key"), false, "API key must stay in header, never URL");
-    assert.equal(calls[0].headers["x-goog-api-key"], "gm-secret-key");
+    assert.equal(calls[0].url.includes("env-google-key"), false, "API key must stay in header, never URL");
     assert.deepEqual(calls[0].body.generationConfig.thinkingConfig, { thinkingBudget: 0 });
     assert.equal(calls[1].body.generationConfig.thinkingConfig, undefined);
+
+    pp.configure({
+      geminiApiKey: "tts-gemini-key",
+      preprocessGeminiApiKey: "gm-override-key",
+    });
+    await pp.preprocess({ id: "g-override", text: "Override markdown.", force: true, test: true });
+    assert.equal(calls[2].headers["x-goog-api-key"], "gm-override-key", "preprocessGeminiApiKey takes precedence over geminiApiKey");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test("Preprocessor Paseo Provider creates a background autoArchive agent and cleans temp cwd on error", async () => {
+test("Preprocessor Paseo Provider reuses empty helperDir, denies tools, and archives workspace", async () => {
   const fs = require("node:fs");
   const os = require("node:os");
   const path = require("node:path");
   const { Preprocessor } = require("../.test-build/server/preprocess.js");
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ra-preprocess-pa-"));
+  const helperDir = path.join(tmpDir, "helper-workdir");
   try {
     let createdOpts = null;
     let archived = 0;
+    const archivedWorkspaces = [];
     const okPaseo = {
       agents: {
         async create(opts) {
           createdOpts = opts;
           return {
+            workspaceId: "wks_ok",
             async waitForFinish() {
               return { status: "idle", lastMessage: "<think>plan</think>Spoken via Paseo." };
             },
@@ -1447,8 +1458,11 @@ test("Preprocessor Paseo Provider creates a background autoArchive agent and cle
           };
         },
       },
+      workspaces: {
+        async archive(workspaceId) { archivedWorkspaces.push(workspaceId); },
+      },
     };
-    const pp = new Preprocessor(path.join(tmpDir, "rewrites.json"));
+    const pp = new Preprocessor(path.join(tmpDir, "rewrites.json"), { helperDir });
     pp.configure({
       mode: "always",
       provider: "paseo",
@@ -1462,10 +1476,16 @@ test("Preprocessor Paseo Provider creates a background autoArchive agent and cle
     assert.equal(res.text, "Spoken via Paseo.");
     assert.equal(createdOpts.background, true);
     assert.equal(createdOpts.autoArchive, true);
+    assert.equal(createdOpts.cwd, helperDir);
     assert.equal(createdOpts.config.provider, "codex/gpt-5-mini");
     assert.equal(createdOpts.config.thinkingOptionId, "low");
+    assert.deepEqual(createdOpts.config.toolPolicy.preapproved, []);
+    assert.equal(createdOpts.config.toolPolicy.unmatched, "deny");
+    assert.match(createdOpts.config.systemPrompt, /Do not use tools/);
     assert.equal(archived, 1);
-    assert.equal(fs.existsSync(createdOpts.cwd), false, "temp cwd must be removed after run");
+    assert.deepEqual(archivedWorkspaces, ["wks_ok"]);
+    assert.equal(fs.existsSync(helperDir), true);
+    assert.deepEqual(fs.readdirSync(helperDir), []);
 
     let errCwd = "";
     let errArchived = 0;
@@ -1474,6 +1494,7 @@ test("Preprocessor Paseo Provider creates a background autoArchive agent and cle
         async create(opts) {
           errCwd = opts.cwd;
           return {
+            workspaceId: "wks_err",
             async waitForFinish() {
               return { status: "error", error: "provider boom" };
             },
@@ -1481,12 +1502,16 @@ test("Preprocessor Paseo Provider creates a background autoArchive agent and cle
           };
         },
       },
+      workspaces: {
+        async archive(workspaceId) { archivedWorkspaces.push(workspaceId); },
+      },
     };
     const errRes = await pp.preprocess({ id: "p2", text: "Other text." }, { paseo: errPaseo });
     assert.equal(errRes.rewritten, false);
     assert.match(errRes.fallbackReason, /provider boom/);
+    assert.equal(errCwd, helperDir, "reuses the same empty helperDir across calls");
     assert.equal(errArchived, 1);
-    assert.equal(fs.existsSync(errCwd), false, "temp cwd must be removed even on error");
+    assert.deepEqual(archivedWorkspaces, ["wks_ok", "wks_err"]);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

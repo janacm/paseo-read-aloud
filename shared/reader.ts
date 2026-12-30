@@ -104,6 +104,7 @@ export const voiceSettings = defineSettings({
     preprocessModel: z.string().trim().default(""),
     preprocessDisableThinking: z.boolean().default(true),
     preprocessGeminiModel: z.string().trim().default("gemini-2.5-flash-lite"),
+    preprocessGeminiApiKey: z.string().trim().default(""),
     preprocessPaseoProvider: z.string().trim().default(""),
     preprocessPaseoModel: z.string().trim().default(""),
     preprocessPaseoThinking: z.string().trim().default(""),

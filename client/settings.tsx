@@ -101,6 +101,9 @@ function VoiceSettingsForm({
   const [preprocessGeminiModel, setPreprocessGeminiModel] = useState(
     settings.values.preprocessGeminiModel,
   );
+  const [preprocessGeminiApiKey, setPreprocessGeminiApiKey] = useState(
+    settings.values.preprocessGeminiApiKey,
+  );
   const [preprocessPaseoProvider, setPreprocessPaseoProvider] = useState(
     settings.values.preprocessPaseoProvider,
   );
@@ -132,6 +135,7 @@ function VoiceSettingsForm({
     setPreprocessModel(settings.values.preprocessModel);
     setPreprocessDisableThinking(settings.values.preprocessDisableThinking);
     setPreprocessGeminiModel(settings.values.preprocessGeminiModel);
+    setPreprocessGeminiApiKey(settings.values.preprocessGeminiApiKey);
     setPreprocessPaseoProvider(settings.values.preprocessPaseoProvider);
     setPreprocessPaseoModel(settings.values.preprocessPaseoModel);
     setPreprocessPaseoThinking(settings.values.preprocessPaseoThinking);
@@ -158,6 +162,7 @@ function VoiceSettingsForm({
       preprocessModel: preprocessModel.trim(),
       preprocessDisableThinking,
       preprocessGeminiModel: preprocessGeminiModel.trim() || "gemini-2.5-flash-lite",
+      preprocessGeminiApiKey: preprocessGeminiApiKey.trim(),
       preprocessPaseoProvider: preprocessPaseoProvider.trim(),
       preprocessPaseoModel: preprocessPaseoModel.trim(),
       preprocessPaseoThinking: preprocessPaseoThinking.trim(),
@@ -174,6 +179,7 @@ function VoiceSettingsForm({
       preprocessModel,
       preprocessDisableThinking,
       preprocessGeminiModel,
+      preprocessGeminiApiKey,
       preprocessPaseoProvider,
       preprocessPaseoModel,
       preprocessPaseoThinking,
@@ -193,6 +199,7 @@ function VoiceSettingsForm({
     preprocessModel.trim() !== v.preprocessModel ||
     preprocessDisableThinking !== v.preprocessDisableThinking ||
     (preprocessGeminiModel.trim() || "gemini-2.5-flash-lite") !== v.preprocessGeminiModel ||
+    preprocessGeminiApiKey.trim() !== v.preprocessGeminiApiKey ||
     preprocessPaseoProvider.trim() !== v.preprocessPaseoProvider ||
     preprocessPaseoModel.trim() !== v.preprocessPaseoModel ||
     preprocessPaseoThinking.trim() !== v.preprocessPaseoThinking ||
@@ -535,10 +542,10 @@ function VoiceSettingsForm({
               <SettingsInput
                 key={`gm-key-${settings.revision}`}
                 label="API key override (optional)"
-                hint="Leave blank to reuse the Gemini API key above or GEMINI_API_KEY from the daemon environment."
+                hint="Leave blank to reuse the Gemini API key above, GEMINI_API_KEY, or GOOGLE_API_KEY from the daemon environment."
                 placeholder="AIza..."
-                initialValue={preprocessApiKey}
-                onChangeText={setPreprocessApiKey}
+                initialValue={preprocessGeminiApiKey}
+                onChangeText={setPreprocessGeminiApiKey}
                 secureTextEntry
                 disabled={settings.saving}
               />
