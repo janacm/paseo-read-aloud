@@ -51,6 +51,44 @@ export const geminiTtsModels = [
 ] as const;
 export type GeminiTtsModel = (typeof geminiTtsModels)[number];
 
+export const preprocessModes = ["off", "smart", "always"] as const;
+export type PreprocessMode = (typeof preprocessModes)[number];
+
+export const preprocessProviders = ["openai", "gemini", "paseo"] as const;
+export type PreprocessProvider = (typeof preprocessProviders)[number];
+
+export const DEFAULT_PREPROCESS_PROMPT = [
+  "Rewrite the text below into a natural spoken script so it sounds clear and effortless when read aloud by a text-to-speech voice.",
+  "Keep the full meaning, key facts, and original language without padding. Follow these rules:",
+  "- Keep Markdown section headings (#, ##, ###) on their own lines so chapter navigation still works, and remove all other Markdown (# in prose, *, |, backticks, bullets) and emoji.",
+  "- Never read URLs, long file paths, or hashes verbatim: replace every URL with its site name (for example, 'a GitHub link') and shorten file paths to the filename.",
+  "- Turn tables into short prose comparisons and describe code blocks or shell commands by what they do rather than reading syntax.",
+  "- Write numbers, symbols, and unfamiliar acronyms in a natural spoken form.",
+  "- Return only the rewritten script, with no preface.",
+].join("\n");
+
+const FENCED_CODE_RE = /```/;
+const TABLE_RE = /^\s*\|?.+\|.+\r?\n\s*\|?\s*:?-{3,}:?\s*\|/m;
+const URL_RE = /https?:\/\/\S+/gi;
+const MULTI_SEG_PATH_RE =
+  /(?:^|[\s(`])(?:~\/|[A-Za-z]:\\|\/(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+|[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+){2,})/g;
+const INLINE_CODE_RE = /`[^`\n]+`/g;
+const LATEX_MATH_RE = /\$\$[\s\S]+?\$\$|\\(?:frac|sum|int|sqrt|begin)\b/;
+
+export function needsPreprocess(markdown: string): boolean {
+  if (!markdown) return false;
+  if (FENCED_CODE_RE.test(markdown)) return true;
+  if (TABLE_RE.test(markdown)) return true;
+  if (LATEX_MATH_RE.test(markdown)) return true;
+  const urls = markdown.match(URL_RE) ?? [];
+  if (urls.length >= 2 || urls.some((u) => u.length >= 50)) return true;
+  const paths = markdown.match(MULTI_SEG_PATH_RE) ?? [];
+  if (paths.length >= 2) return true;
+  const inlineCodes = markdown.match(INLINE_CODE_RE) ?? [];
+  if (inlineCodes.length >= 3) return true;
+  return false;
+}
+
 export const voiceSettings = defineSettings({
   id: "voices",
   scope: "host",
@@ -59,6 +97,17 @@ export const voiceSettings = defineSettings({
     googleCloudApiKey: z.string().trim().default(""),
     geminiApiKey: z.string().trim().default(""),
     geminiModel: z.enum(geminiTtsModels).default("gemini-3.8-flash-tts"),
+    preprocessMode: z.enum(preprocessModes).default("off"),
+    preprocessProvider: z.enum(preprocessProviders).default("openai"),
+    preprocessBaseUrl: z.string().trim().default(""),
+    preprocessApiKey: z.string().trim().default(""),
+    preprocessModel: z.string().trim().default(""),
+    preprocessDisableThinking: z.boolean().default(true),
+    preprocessGeminiModel: z.string().trim().default("gemini-2.5-flash-lite"),
+    preprocessPaseoProvider: z.string().trim().default(""),
+    preprocessPaseoModel: z.string().trim().default(""),
+    preprocessPaseoThinking: z.string().trim().default(""),
+    preprocessPrompt: z.string().default(""),
   }),
 });
 
@@ -97,6 +146,61 @@ export const progressRpc = defineRpc({
   input: z.object({ id: z.string().min(1).max(512), save: bookmark.optional() }),
   output: bookmark,
 });
+
+export const preprocessRpc = defineRpc({
+  name: "reader.preprocess",
+  input: z.object({
+    id: z.string().min(1).max(512),
+    text: z.string().min(1).max(200_000),
+    force: z.boolean().optional(),
+    test: z.boolean().optional(),
+  }),
+  output: z.object({
+    text: z.string(),
+    rewritten: z.boolean(),
+    mode: z.enum(preprocessModes),
+    provider: z.string().optional(),
+    model: z.string().optional(),
+    cached: z.boolean().optional(),
+    durationMs: z.number().nonnegative().optional(),
+    fallbackReason: z.string().optional(),
+  }),
+});
+export type PreprocessResult = z.infer<typeof preprocessRpc.output>;
+
+export const preprocessStatusRpc = defineRpc({
+  name: "reader.preprocess-status",
+  input: z.object({}),
+  output: z.object({
+    mode: z.enum(preprocessModes),
+    provider: z.enum(preprocessProviders),
+    configured: z.boolean(),
+    label: z.string(),
+  }),
+});
+export type PreprocessStatus = z.infer<typeof preprocessStatusRpc.output>;
+
+export const paseoProvidersRpc = defineRpc({
+  name: "reader.paseo-providers",
+  input: z.object({}),
+  output: z.object({
+    providers: z.array(
+      z.object({
+        id: z.string(),
+        label: z.string(),
+        models: z.array(
+          z.object({
+            id: z.string(),
+            label: z.string(),
+            isDefault: z.boolean().optional(),
+            thinking: z.array(z.object({ id: z.string(), label: z.string() })).optional(),
+          }),
+        ),
+      }),
+    ),
+  }),
+});
+export type PaseoProvidersCatalog = z.infer<typeof paseoProvidersRpc.output>;
 
 export const audio = z.array(z.object({
   base64: z.string().min(1),

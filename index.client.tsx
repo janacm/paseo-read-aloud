@@ -19,6 +19,7 @@ import {
   Player, sidebarPresentation, type Reading, type Reply,
 } from "./client/player";
 import { followWebReply, prepareWebClip, stopAllWebAudio, webOutput } from "./client/web";
+import { preprocessStatusRpc } from "./shared/reader";
 
 const schema = z.object({ text: z.string(), messageId: z.string() });
 const replyId = (agent: string, messageId: string | undefined, time: Date | string, text: string) =>
@@ -124,6 +125,14 @@ function PausedNotice({ reading, theme, onOpenPlayer, onClose }: {
 
 export default function contribute(client: PluginClientContext) {
   const player = new Player(client, webOutput(), stopAllWebAudio, prepareWebClip);
+  const refreshPreprocessStatus = () => {
+    if (typeof client.rpc !== "function") return;
+    void client.rpc(preprocessStatusRpc, {}).then(
+      (status) => player.setPreprocessStatus(status),
+      () => {},
+    );
+  };
+  refreshPreprocessStatus();
   const openVoiceSettings =
     typeof client.openSettings === "function" ? () => client.openSettings("voices") : undefined;
 
@@ -153,7 +162,7 @@ export default function contribute(client: PluginClientContext) {
     const container = useRef<View>(null);
     const article = useSyncExternalStore(player.subscribe, () => {
       const r = player.snapshot();
-      return r?.id === id && r.phase !== "done" && r.phase !== "error" ? r.article : null;
+      return r?.id === id && r.phase !== "done" && r.phase !== "error" && !r.preprocessed ? r.article : null;
     });
     useEffect(() => {
       if (article) return followWebReply(container.current, article, player, theme.colors);
@@ -361,7 +370,7 @@ export default function contribute(client: PluginClientContext) {
         id: "voices",
         title: "Read Aloud",
         icon: "Volume2",
-        Component: createVoiceSettingsScreen(client.playAudio),
+        Component: createVoiceSettingsScreen(client.playAudio, refreshPreprocessStatus),
       }),
     );
   }
@@ -373,10 +382,10 @@ export default function contribute(client: PluginClientContext) {
   if (typeof client.addCommandCenterItem === "function") {
     cleanups.push(client.addCommandCenterItem({
       id: "configure-voices",
-      title: "Configure Read Aloud Voices (Google HD)",
+      title: "Configure Read Aloud Voices & Pre-processing",
       icon: "Settings",
       context: "global",
-      keywords: ["read aloud", "tts", "voice", "google", "umbriel", "gacrux", "chirp", "gemini", "api key", "settings"],
+      keywords: ["read aloud", "tts", "voice", "google", "umbriel", "gacrux", "chirp", "gemini", "api key", "settings", "preprocess", "rewrite", "nemotron", "llm"],
       onSelect({ openSettings }) {
         openSettings("voices");
       },

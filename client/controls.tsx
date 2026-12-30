@@ -255,9 +255,19 @@ export function Controls({ theme, player, reading: r, onOpenSettings, onLocated 
         <Icon name="AudioLines" color={c.accent} size={17} />
         <Text numberOfLines={1} style={{ ...small, flex: 1 }}>
           {preview === null
-            ? `${status[r.phase]} · ${Math.round(position * 100)}%${engineTag ? ` · ${engineTag}` : ""}`
+            ? `${r.phase === "loading" && r.statusText ? r.statusText : status[r.phase]} · ${Math.round(position * 100)}%${engineTag ? ` · ${engineTag}` : ""}`
             : `Seek to ${Math.round(position * 100)}%`}
         </Text>
+        {(r.preprocessed || player.canPreprocess?.()) && (
+          <Button
+            theme={theme}
+            icon="Sparkles"
+            caption={r.preprocessed ? "Spoken" : "Original"}
+            label={r.preprocessed ? "Switch to original text" : "Rewrite reply for speech"}
+            active={Boolean(r.preprocessed)}
+            onPress={() => player.togglePreprocess?.()}
+          />
+        )}
         <Button theme={theme} label="Switch voice" caption={voices[r.voice]}
           onPress={() => setMenu(menu === "voice" ? null : "voice")} />
         <Button theme={theme} label="Stop reading and save progress" icon="X" caption="Stop" onPress={player.close} />
@@ -299,7 +309,7 @@ export function Controls({ theme, player, reading: r, onOpenSettings, onLocated 
             icon={r.voice === voice ? "Check" : undefined}
             onPress={() => { setMenu(null); player.configure({ voice }); }} />)}
         {onOpenSettings && (
-          <Button theme={theme} icon="Settings" label="Configure Google HD voice API keys"
+          <Button theme={theme} icon="Settings" label="Configure voice and pre-processing settings"
             caption="API keys" onPress={() => { setMenu(null); onOpenSettings(); }} />
         )}
       </View>}

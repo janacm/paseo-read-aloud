@@ -1242,3 +1242,321 @@ assert b"".join(chunks) == pcm
   execFileSync(process.platform === "win32" ? "python.exe" : "python3",
     ["-I", "-u", "-X", "utf8", "-", "."], { input: probe, encoding: "utf8" });
 });
+
+test("needsPreprocess detects code blocks, tables, math, dense URLs, paths, and inline code", () => {
+  const { needsPreprocess } = require("../.test-build/shared/reader.js");
+  assert.equal(needsPreprocess("Just a plain conversational answer with no formatting."), false);
+  assert.equal(needsPreprocess("See https://example.com/short for details."), false);
+  assert.equal(needsPreprocess("Here is a snippet:\n```ts\nconst x = 1;\n```"), true);
+  assert.equal(needsPreprocess("| A | B |\n| --- | --- |\n| 1 | 2 |"), true);
+  assert.equal(needsPreprocess("Two links: https://a.test and https://b.test"), true);
+  assert.equal(needsPreprocess("Long url: https://example.com/some/very/long/path/that/exceeds/fifty/chars"), true);
+  assert.equal(needsPreprocess("Paths: src/a/b.ts and src/c/d.ts"), true);
+  assert.equal(needsPreprocess("Tokens `one`, `two`, and `three` inline."), true);
+  assert.equal(needsPreprocess("Formula $$x^2 + y^2 = z^2$$"), true);
+});
+
+test("validateOpenAiBaseUrl enforces HTTPS remotely, allows loopback HTTP, rejects credentials", () => {
+  const { validateOpenAiBaseUrl } = require("../.test-build/server/preprocess.js");
+  assert.equal(
+    validateOpenAiBaseUrl("https://integrate.api.nvidia.com/v1/").endpoint,
+    "https://integrate.api.nvidia.com/v1/chat/completions",
+  );
+  assert.equal(
+    validateOpenAiBaseUrl("https://example.com/v1/chat/completions").endpoint,
+    "https://example.com/v1/chat/completions",
+  );
+  assert.equal(validateOpenAiBaseUrl("http://127.0.0.1:11434/v1").isLoopback, true);
+  assert.equal(validateOpenAiBaseUrl("http://localhost:8000/v1").isLoopback, true);
+  assert.equal(validateOpenAiBaseUrl("http://[::1]:8080/v1").isLoopback, true);
+  assert.throws(() => validateOpenAiBaseUrl("http://remote.example.com/v1"), /https/i);
+  assert.throws(() => validateOpenAiBaseUrl("https://user:pass@example.com/v1"), /credentials/i);
+  assert.throws(() => validateOpenAiBaseUrl("ftp://example.com/v1"), /https/i);
+  assert.throws(() => validateOpenAiBaseUrl(""), /not configured/i);
+});
+
+test("stripThinkTags removes think blocks and outer code fences", () => {
+  const { stripThinkTags } = require("../.test-build/server/preprocess.js");
+  assert.equal(stripThinkTags("<think>internal reasoning</think>\nSpoken output."), "Spoken output.");
+  assert.equal(stripThinkTags("```markdown\n## Heading\nSpoken line.\n```"), "## Heading\nSpoken line.");
+});
+
+test("Preprocessor OpenAI-compatible supports env key scoping, 400 retry, disk cache, and error fallback", async () => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const { Preprocessor } = require("../.test-build/server/preprocess.js");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ra-preprocess-oa-"));
+  const cacheFile = path.join(tmpDir, "rewrites.json");
+  try {
+    const calls = [];
+    const fakeFetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      calls.push({ url, headers: init.headers, body, redirect: init.redirect });
+      if (body.chat_template_kwargs) {
+        return new Response("unknown field chat_template_kwargs", { status: 400 });
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: "<think>x</think>## Summary\nClean spoken text." } }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    const pp = new Preprocessor(cacheFile, {
+      fetch: fakeFetch,
+      env: { NVIDIA_API_KEY: "test-nv-key" },
+    });
+    pp.configure({
+      mode: "smart",
+      provider: "openai",
+      baseUrl: "https://other.example.com/v1",
+      apiKey: "",
+      model: "demo-model",
+      disableThinking: true,
+    });
+    assert.equal(pp.status().configured, false, "NVIDIA_API_KEY must not leak to unrelated hosts");
+
+    pp.configure({
+      baseUrl: "https://integrate.api.nvidia.com/v1",
+      model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    });
+    assert.equal(pp.status().configured, true);
+
+    const skipped = await pp.preprocess({ id: "plain", text: "Simple prose only." });
+    assert.equal(skipped.rewritten, false);
+    assert.equal(calls.length, 0);
+
+    const input = { id: "code", text: "Run:\n```sh\necho hi\n```" };
+    const first = await pp.preprocess(input);
+    assert.equal(first.rewritten, true);
+    assert.equal(first.cached, false);
+    assert.equal(first.text, "## Summary\nClean spoken text.");
+    assert.equal(calls.length, 2, "retries once without chat_template_kwargs on HTTP 400");
+    assert.equal(calls[0].redirect, "error");
+    assert.equal(calls[0].headers.Authorization, "Bearer test-nv-key");
+    assert.deepEqual(calls[0].body.chat_template_kwargs, { enable_thinking: false });
+    assert.equal(calls[1].body.chat_template_kwargs, undefined);
+
+    const second = new Preprocessor(cacheFile, {
+      fetch: async () => { throw new Error("should hit disk cache"); },
+      env: { NVIDIA_API_KEY: "test-nv-key" },
+    });
+    second.configure({
+      mode: "smart",
+      provider: "openai",
+      baseUrl: "https://integrate.api.nvidia.com/v1",
+      model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+      disableThinking: true,
+    });
+    const hit = await second.preprocess(input);
+    assert.equal(hit.rewritten, true);
+    assert.equal(hit.cached, true);
+    assert.equal(hit.text, "## Summary\nClean spoken text.");
+
+    const failing = new Preprocessor(path.join(tmpDir, "fail.json"), {
+      fetch: async () => new Response("server down", { status: 503 }),
+      env: { NVIDIA_API_KEY: "test-nv-key" },
+    });
+    failing.configure({
+      mode: "always",
+      provider: "openai",
+      baseUrl: "https://integrate.api.nvidia.com/v1",
+      model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    });
+    const fallback = await failing.preprocess({ id: "f1", text: "Hello world." });
+    assert.equal(fallback.rewritten, false);
+    assert.equal(fallback.text, "Hello world.");
+    assert.match(fallback.fallbackReason, /503/);
+    await assert.rejects(() => failing.preprocess({ id: "f2", text: "Hello.", test: true }), /503/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Preprocessor Gemini sends header auth, filters thought parts, and retries without thinkingConfig", async () => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const { Preprocessor } = require("../.test-build/server/preprocess.js");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ra-preprocess-gm-"));
+  try {
+    const calls = [];
+    const pp = new Preprocessor(path.join(tmpDir, "rewrites.json"), {
+      fetch: async (url, init) => {
+        const body = JSON.parse(init.body);
+        calls.push({ url, headers: init.headers, body, redirect: init.redirect });
+        if (body.generationConfig.thinkingConfig) {
+          return new Response("Unknown name thinkingConfig", { status: 400 });
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [{
+              content: {
+                parts: [
+                  { text: "internal thought", thought: true },
+                  { text: "Spoken Gemini script." },
+                ],
+              },
+            }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+      env: {},
+    });
+    pp.configure({
+      mode: "always",
+      provider: "gemini",
+      geminiApiKey: "gm-secret-key",
+      geminiModel: "gemini-2.5-flash-lite",
+      disableThinking: true,
+    });
+    assert.equal(pp.status().configured, true);
+    const res = await pp.preprocess({ id: "g1", text: "Some markdown." });
+    assert.equal(res.rewritten, true);
+    assert.equal(res.text, "Spoken Gemini script.");
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].redirect, "error");
+    assert.equal(calls[0].url.includes("gm-secret-key"), false, "API key must stay in header, never URL");
+    assert.equal(calls[0].headers["x-goog-api-key"], "gm-secret-key");
+    assert.deepEqual(calls[0].body.generationConfig.thinkingConfig, { thinkingBudget: 0 });
+    assert.equal(calls[1].body.generationConfig.thinkingConfig, undefined);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Preprocessor Paseo Provider creates a background autoArchive agent and cleans temp cwd on error", async () => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const { Preprocessor } = require("../.test-build/server/preprocess.js");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ra-preprocess-pa-"));
+  try {
+    let createdOpts = null;
+    let archived = 0;
+    const okPaseo = {
+      agents: {
+        async create(opts) {
+          createdOpts = opts;
+          return {
+            async waitForFinish() {
+              return { status: "idle", lastMessage: "<think>plan</think>Spoken via Paseo." };
+            },
+            async archive() { archived++; },
+          };
+        },
+      },
+    };
+    const pp = new Preprocessor(path.join(tmpDir, "rewrites.json"));
+    pp.configure({
+      mode: "always",
+      provider: "paseo",
+      paseoProvider: "codex",
+      paseoModel: "gpt-5-mini",
+      paseoThinking: "low",
+    });
+    assert.equal(pp.status().configured, true);
+    const res = await pp.preprocess({ id: "p1", text: "Raw text." }, { paseo: okPaseo });
+    assert.equal(res.rewritten, true);
+    assert.equal(res.text, "Spoken via Paseo.");
+    assert.equal(createdOpts.background, true);
+    assert.equal(createdOpts.autoArchive, true);
+    assert.equal(createdOpts.config.provider, "codex/gpt-5-mini");
+    assert.equal(createdOpts.config.thinkingOptionId, "low");
+    assert.equal(archived, 1);
+    assert.equal(fs.existsSync(createdOpts.cwd), false, "temp cwd must be removed after run");
+
+    let errCwd = "";
+    let errArchived = 0;
+    const errPaseo = {
+      agents: {
+        async create(opts) {
+          errCwd = opts.cwd;
+          return {
+            async waitForFinish() {
+              return { status: "error", error: "provider boom" };
+            },
+            async archive() { errArchived++; },
+          };
+        },
+      },
+    };
+    const errRes = await pp.preprocess({ id: "p2", text: "Other text." }, { paseo: errPaseo });
+    assert.equal(errRes.rewritten, false);
+    assert.match(errRes.fallbackReason, /provider boom/);
+    assert.equal(errArchived, 1);
+    assert.equal(fs.existsSync(errCwd), false, "temp cwd must be removed even on error");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Player pre-processing stays off by default, toggles Spoken/Original, and handles fallback", async () => {
+  const { preprocessRpc } = require("../.test-build/shared/reader.js");
+  const { host, plays } = fakeHost();
+  const preprocessCalls = [];
+  const origRpc = host.rpc;
+  host.rpc = async (contract, input) => {
+    if (contract === preprocessRpc) {
+      preprocessCalls.push(input);
+      if (input.id === "fallback-reply") {
+        return {
+          text: input.text,
+          rewritten: false,
+          mode: "smart",
+          fallbackReason: "Pre-processing failed (offline) — playing original text.",
+        };
+      }
+      return {
+        text: "Spoken rewritten summary of the code block.",
+        rewritten: true,
+        mode: "smart",
+        provider: "openai",
+        model: "nemotron",
+      };
+    }
+    return origRpc(contract, input);
+  };
+
+  const player = new Player(host);
+  const codeReply = { id: "code-reply", agent: "one", text: "Check:\n```js\nconsole.log(1)\n```" };
+
+  // Default off: never calls preprocessRpc.
+  await player.select(codeReply);
+  assert.equal(preprocessCalls.length, 0);
+  assert.equal(player.snapshot().preprocessed, false);
+  player.close();
+
+  // Smart mode enabled: prewarm skips verbatim synthesis, select calls preprocessRpc.
+  player.setPreprocessStatus({ mode: "smart", provider: "openai", configured: true, label: "nemotron" });
+  player.prewarm(codeReply);
+  assert.equal(plays.length, 0);
+
+  await player.select(codeReply);
+  assert.equal(preprocessCalls.length, 1);
+  assert.equal(player.snapshot().preprocessed, true);
+  assert.equal(player.snapshot().preprocessLabel, "nemotron");
+  assert.match(player.snapshot().article.passages[0].text, /Spoken rewritten summary/);
+
+  // Toggle back to Original skips preprocessRpc.
+  player.togglePreprocess();
+  await next();
+  await next();
+  assert.equal(preprocessCalls.length, 1);
+  assert.equal(player.snapshot().preprocessed, false);
+
+  // Toggle back to Spoken forces preprocessRpc.
+  player.togglePreprocess();
+  await next();
+  await next();
+  assert.equal(preprocessCalls.length, 2);
+  assert.equal(preprocessCalls[1].force, true);
+  assert.equal(player.snapshot().preprocessed, true);
+
+  // Fallback keeps playing original text and surfaces warning.
+  await player.select({ id: "fallback-reply", agent: "one", text: "Fallback:\n```sh\nls\n```" });
+  assert.equal(player.snapshot().preprocessed, false);
+  assert.match(player.snapshot().warning, /offline/);
+  player.close();
+});

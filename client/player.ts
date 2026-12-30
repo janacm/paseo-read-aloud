@@ -1,5 +1,16 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { initialBookmark, progressRpc, speakRpc, speechStream, SpeechBuffer, type AudioParts, type Bookmark } from "../shared/reader";
+import {
+  initialBookmark,
+  needsPreprocess,
+  preprocessRpc,
+  progressRpc,
+  speakRpc,
+  speechStream,
+  SpeechBuffer,
+  type AudioParts,
+  type Bookmark,
+  type PreprocessStatus,
+} from "../shared/reader";
 import { locate, prepare, type Article } from "./article";
 import { alignWords, estimatedWord, timedWord, type ReadingWord } from "./read-along";
 
@@ -19,6 +30,10 @@ export interface Reading extends Bookmark {
   provider?: string;
   error?: string;
   warning?: string;
+  rawText?: string;
+  preprocessed?: boolean;
+  preprocessLabel?: string;
+  statusText?: string;
 }
 
 export type ClipOutput = (clip: AudioParts[number], offset: number, speed: number) => {
@@ -160,11 +175,30 @@ export class Player {
   private lastSave = 0;
   private loadingBookmark = false;
   private activeBatches?: SpeechBatch[];
+  private preprocessStatus: PreprocessStatus = {
+    mode: "off",
+    provider: "openai",
+    configured: false,
+    label: "",
+  };
 
   constructor(private client: Pick<PluginClientContext, "playAudio" | "rpc" | "subscribe">,
               private output?: ClipOutput,
               private onStopAll?: () => void,
               private prepareClip?: (clip: AudioParts[number]) => void) {}
+
+  setPreprocessStatus = (status: PreprocessStatus) => {
+    this.preprocessStatus = status;
+    for (const notify of this.listeners) notify();
+  };
+  canPreprocess = () => this.preprocessStatus.configured;
+  private shouldAutoPreprocess(text: string): boolean {
+    if (!this.preprocessStatus.configured) return false;
+    return (
+      this.preprocessStatus.mode === "always" ||
+      (this.preprocessStatus.mode === "smart" && needsPreprocess(text))
+    );
+  }
 
   snapshot = () => this.current;
   subscribe = (listener: () => void) => {
@@ -312,6 +346,7 @@ export class Player {
   /** Silently warm up passages 0 & 1 on hover/press-in for free Edge/Local voices (skip metered Google voices). */
   prewarm = (reply: Reply) => {
     if (isGoogleVoiceId(this.defaults.voice)) return;
+    if (this.shouldAutoPreprocess(reply.text)) return;
     if (this.current?.id === reply.id || this.prewarmed.has(reply.id)) return;
     const article = prepare(reply.text);
     const docLang = detectArticleLang(article);
@@ -335,28 +370,117 @@ export class Player {
     this.set(null);
   };
 
-  select = async ({ agent, id, text }: Reply) => {
+  select = async (
+    { agent, id, text }: Reply,
+    options?: { preprocess?: "auto" | "force" | "original"; resetFraction?: boolean },
+  ) => {
     this.close();
-    const article = prepare(text);
-    const base = { fraction: 0, ...this.defaults, id, agent, article };
-    if (!article.seconds) {
+    const preprocessMode = options?.preprocess ?? "auto";
+    const runPreprocess =
+      preprocessMode === "force" ||
+      (preprocessMode === "auto" && this.shouldAutoPreprocess(text));
+    const initialArticle = prepare(text);
+    const base = {
+      fraction: 0,
+      ...this.defaults,
+      id,
+      agent,
+      article: initialArticle,
+      rawText: text,
+      preprocessed: false,
+    };
+    if (!runPreprocess && !initialArticle.seconds) {
       this.set({ ...base, phase: "error", error: "No readable text found (links and code blocks were skipped)." });
       return;
     }
     const revision = this.revision;
     this.loadingBookmark = true;
-    this.set({ ...base, phase: "loading" });
+    this.set({
+      ...base,
+      phase: "loading",
+      ...(runPreprocess ? { statusText: "Rewriting for speech..." } : {}),
+    });
     let saved: Bookmark = { fraction: 0, ...this.defaults };
     let warning: string | undefined;
-    try {
-      saved = await this.client.rpc(progressRpc, { id });
-    } catch {
-      warning = "Couldn't restore previous progress; starting from the beginning.";
+    let article = initialArticle;
+    let preprocessed = false;
+    let preprocessLabel: string | undefined;
+
+    if (runPreprocess) {
+      const [progressRes, preprocessRes] = await Promise.allSettled([
+        this.client.rpc(progressRpc, { id }),
+        this.client.rpc(preprocessRpc, { id, text, force: preprocessMode === "force" }),
+      ]);
+      if (revision !== this.revision) return;
+      if (progressRes.status === "fulfilled") {
+        saved = progressRes.value;
+      } else {
+        warning = "Couldn't restore previous progress; starting from the beginning.";
+      }
+      if (preprocessRes.status === "fulfilled") {
+        const result = preprocessRes.value;
+        if (result.rewritten) {
+          const rewrittenArticle = prepare(result.text);
+          if (rewrittenArticle.seconds > 0) {
+            article = rewrittenArticle;
+            preprocessed = true;
+            preprocessLabel = result.model || result.provider;
+          }
+        } else if (result.fallbackReason) {
+          warning = result.fallbackReason;
+        }
+      } else {
+        const reason = preprocessRes.reason instanceof Error
+          ? preprocessRes.reason.message
+          : String(preprocessRes.reason);
+        warning = `Pre-processing failed (${reason}) — playing original text.`;
+      }
+      if (!article.seconds) {
+        this.loadingBookmark = false;
+        this.set({
+          ...base,
+          article,
+          phase: "error",
+          statusText: undefined,
+          warning,
+          error: "No readable text found (links and code blocks were skipped).",
+        });
+        return;
+      }
+    } else {
+      try {
+        saved = await this.client.rpc(progressRpc, { id });
+      } catch {
+        warning = "Couldn't restore previous progress; starting from the beginning.";
+      }
+      if (revision !== this.revision) return;
     }
-    if (revision !== this.revision) return;
+
+    if (options?.resetFraction) {
+      saved = { ...saved, fraction: 0 };
+    }
     this.defaults = { voice: saved.voice, speed: saved.speed };
     this.loadingBookmark = false;
-    this.play({ ...base, ...saved, phase: "loading", warning, detached: this.current?.detached });
+    this.play({
+      ...base,
+      article,
+      preprocessed,
+      preprocessLabel,
+      ...saved,
+      phase: "loading",
+      warning,
+      statusText: undefined,
+      detached: this.current?.detached,
+    });
+  };
+
+  togglePreprocess = () => {
+    const r = this.current;
+    if (!r?.rawText) return;
+    void this.select(
+      { id: r.id, agent: r.agent, text: r.rawText },
+      { preprocess: r.preprocessed ? "original" : "force", resetFraction: true },
+    );
   };
 
   pause = () => {

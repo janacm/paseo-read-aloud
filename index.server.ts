@@ -1,12 +1,26 @@
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { Preprocessor } from "./server/preprocess";
 import { Speech } from "./server/speech";
 import {
-  bookmark, initialBookmark, normalizeSpeed, normalizeVoice, progressRpc, speakRpc, speechStream,
-  voiceSettings, type Bookmark,
+  bookmark,
+  initialBookmark,
+  normalizeSpeed,
+  normalizeVoice,
+  paseoProvidersRpc,
+  preprocessRpc,
+  preprocessStatusRpc,
+  progressRpc,
+  speakRpc,
+  speechStream,
+  voiceSettings,
+  type Bookmark,
+  type PaseoProvidersCatalog,
+  type PreprocessMode,
+  type PreprocessProvider,
 } from "./shared/reader";
 
 const DEFAULTS_KEY = "_defaults";
@@ -35,19 +49,115 @@ function readBookmarks(file: string): Record<string, Bookmark> {
   }
 }
 
+type VoiceSettingsValues = {
+  googleCloudApiKey?: string;
+  geminiApiKey?: string;
+  geminiModel?: string;
+  preprocessMode?: PreprocessMode;
+  preprocessProvider?: PreprocessProvider;
+  preprocessBaseUrl?: string;
+  preprocessApiKey?: string;
+  preprocessModel?: string;
+  preprocessDisableThinking?: boolean;
+  preprocessGeminiModel?: string;
+  preprocessPaseoProvider?: string;
+  preprocessPaseoModel?: string;
+  preprocessPaseoThinking?: string;
+  preprocessPrompt?: string;
+};
+
+type SnapshotModelLike = {
+  id: string;
+  label: string;
+  isDefault?: boolean;
+  thinkingOptions?: Array<{ id: string; label: string }>;
+  thinkingSet?: number;
+};
+
+async function listAvailablePaseoProviders(
+  paseo: PluginHandlerContext["paseo"],
+): Promise<PaseoProvidersCatalog> {
+  const snapshot = await paseo.providers.snapshot().catch(() => null);
+  const thinkingSets = snapshot?.compactSnapshot?.thinkingSets ?? [];
+  const rawEntries: Array<{ id: string; label: string; models?: SnapshotModelLike[] }> = [];
+
+  if (snapshot?.entries?.length) {
+    for (const entry of snapshot.entries) {
+      if (entry.enabled === false || entry.status !== "ready") continue;
+      rawEntries.push({
+        id: entry.provider,
+        label: entry.label || entry.provider,
+        models: entry.models as SnapshotModelLike[] | undefined,
+      });
+    }
+  } else {
+    const available = await paseo.providers.listAvailable().catch(() => null);
+    for (const item of available?.providers ?? []) {
+      if (!item.available) continue;
+      rawEntries.push({ id: item.provider, label: item.provider });
+    }
+  }
+
+  const compactByProvider = new Map<string, SnapshotModelLike[]>();
+  for (const entry of snapshot?.compactSnapshot?.entries ?? []) {
+    if (entry.models?.length) {
+      compactByProvider.set(entry.provider, entry.models as SnapshotModelLike[]);
+    }
+  }
+
+  const providers: PaseoProvidersCatalog["providers"] = [];
+  for (const entry of rawEntries) {
+    let sourceModels = entry.models?.length ? entry.models : compactByProvider.get(entry.id);
+    if (!sourceModels?.length) {
+      const listed = await paseo.providers.listModels(entry.id).catch(() => null);
+      sourceModels = listed?.models as SnapshotModelLike[] | undefined;
+    }
+    const models = (sourceModels ?? []).map((model) => {
+      const resolvedThinking =
+        model.thinkingOptions ??
+        (typeof model.thinkingSet === "number" ? thinkingSets[model.thinkingSet]?.options : undefined);
+      return {
+        id: model.id,
+        label: model.label || model.id,
+        ...(model.isDefault ? { isDefault: true } : {}),
+        ...(resolvedThinking?.length
+          ? { thinking: resolvedThinking.map((t) => ({ id: t.id, label: t.label || t.id })) }
+          : {}),
+      };
+    });
+    providers.push({ id: entry.id, label: entry.label, models });
+  }
+  return { providers };
+}
+
 export default function contribute(server: PluginServerContext) {
   const home = process.env.PASEO_HOME || join(homedir(), ".paseo");
+  const dir = join(home, "read-aloud");
+  const file = join(dir, "progress.json");
   const speech = new Speech(join(home, "models", "local-speech"));
+  const preprocessor = new Preprocessor(join(dir, "rewrites.json"));
 
-  const applyEnvAndSettings = (
-    values?: { googleCloudApiKey?: string; geminiApiKey?: string; geminiModel?: string },
-  ) => {
+  const applyEnvAndSettings = (values?: VoiceSettingsValues) => {
+    const geminiApiKey = values?.geminiApiKey?.trim() || process.env.GEMINI_API_KEY?.trim() || "";
     speech.configure({
       googleCloudApiKey:
         values?.googleCloudApiKey?.trim() || process.env.GOOGLE_CLOUD_TTS_API_KEY?.trim() || "",
-      geminiApiKey:
-        values?.geminiApiKey?.trim() || process.env.GEMINI_API_KEY?.trim() || "",
+      geminiApiKey,
       geminiModel: values?.geminiModel?.trim() || "gemini-3.8-flash-tts",
+    });
+    preprocessor.configure({
+      mode: values?.preprocessMode ?? "off",
+      provider: values?.preprocessProvider ?? "openai",
+      baseUrl: values?.preprocessBaseUrl ?? "",
+      apiKey: values?.preprocessApiKey ?? "",
+      geminiApiKey,
+      model: values?.preprocessModel ?? "",
+      disableThinking: values?.preprocessDisableThinking ?? true,
+      geminiModel: values?.preprocessGeminiModel ?? "gemini-2.5-flash-lite",
+      paseoProvider: values?.preprocessPaseoProvider ?? "",
+      paseoModel: values?.preprocessPaseoModel ?? "",
+      paseoThinking: values?.preprocessPaseoThinking ?? "",
+      prompt: values?.preprocessPrompt ?? "",
     });
   };
   applyEnvAndSettings();
@@ -64,8 +174,6 @@ export default function contribute(server: PluginServerContext) {
   }
 
   speech.warmup();
-  const dir = join(home, "read-aloud");
-  const file = join(dir, "progress.json");
   server.handle(speakRpc, (input) => speech.speak(input));
   server.handle(speechStream, async (input, { push, signal }) => {
     const buffer = speech.request(input, signal);
@@ -78,6 +186,9 @@ export default function contribute(server: PluginServerContext) {
       await push({ ...clip, index });
     }
   });
+  server.handle(preprocessRpc, (input, { paseo }) => preprocessor.preprocess(input, { paseo }));
+  server.handle(preprocessStatusRpc, () => preprocessor.status());
+  server.handle(paseoProvidersRpc, (_input, { paseo }) => listAvailablePaseoProviders(paseo));
   server.handle(progressRpc, ({ id, save }) => {
     const key = createHash("sha256").update(id).digest("hex");
     const entries = readBookmarks(file);
