@@ -1017,7 +1017,7 @@ function VoiceSettingsForm({
         <SettingsCard>
           <SettingsRow
             label="Rewrite cache"
-            hint="Cached LLM speech rewrites (rewrites.json, up to 120 entries)."
+            hint="Rolling cache (rewrites.json) — auto-evicts oldest above 120 entries or 5 MB, and expires after 7 days unused."
           >
             <Text style={mutedStyle}>
               {cacheData
@@ -1029,7 +1029,7 @@ function VoiceSettingsForm({
           </SettingsRow>
           <SettingsRow
             label="Audio cache"
-            hint="Cached synthesized clips (audio-cache, up to 500 entries / 100 MB, 14-day TTL)."
+            hint="Rolling cache (audio-cache) — auto-evicts oldest above 500 entries or 100 MB, and expires after 7 days unused."
           >
             <Text style={mutedStyle}>
               {cacheData
@@ -1053,7 +1053,7 @@ function VoiceSettingsForm({
           </SettingsRow>
           <SettingsAction
             label="Clear cached rewrites and audio"
-            hint="Removes cached LLM rewrites and synthesized audio clips from disk and memory. Saved playback progress is kept."
+            hint="Old entries clear automatically; use this to wipe all cached rewrites and audio immediately. Saved playback progress is kept."
             actionLabel={clearingCache ? "Clearing..." : "Clear Cache"}
             disabled={
               clearingCache ||

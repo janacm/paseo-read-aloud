@@ -224,6 +224,14 @@ export default function contribute(server: PluginServerContext) {
   }
 
   speech.warmup();
+  const CACHE_PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+  const pruneCaches = () => {
+    preprocessor.pruneCache();
+    speech.pruneCache();
+  };
+  pruneCaches();
+  const pruneTimer = setInterval(pruneCaches, CACHE_PRUNE_INTERVAL_MS);
+  pruneTimer.unref?.();
   server.handle(speakRpc, (input) => speech.speak(input));
   server.handle(speechStream, async (input, { push, signal }) => {
     const buffer = speech.request(input, signal);
@@ -271,6 +279,7 @@ export default function contribute(server: PluginServerContext) {
     return save;
   });
   return () => {
+    clearInterval(pruneTimer);
     stopSettings?.();
     speech.close();
   };

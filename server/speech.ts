@@ -194,6 +194,10 @@ export class Speech {
     if (this.cache.size > 128) this.cache.delete(this.cache.keys().next().value!);
   }
 
+  pruneCache(): { entries: number; bytes: number } {
+    return this.diskCache?.prune() ?? { entries: 0, bytes: 0 };
+  }
+
   cacheStats(): { entries: number; bytes: number } {
     return this.diskCache?.stats() ?? { entries: 0, bytes: 0 };
   }

@@ -16,6 +16,9 @@ import {
 const REQUEST_TIMEOUT_MS = 24_000;
 const MAX_CACHE_ENTRIES = 120;
 const MAX_CACHE_TEXT_BYTES = 100_000;
+const DEFAULT_MAX_CACHE_BYTES = 5 * 1024 * 1024;
+const DEFAULT_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const HIT_PERSIST_INTERVAL_MS = 60_000;
 const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash-lite";
 const PASEO_NO_TOOLS_DIRECTIVE =
   "Do not use tools, read or write files, or run commands. Reply directly with the rewritten script only.";
@@ -378,6 +381,7 @@ interface CacheEntry {
   text: string;
   provider: string;
   model: string;
+  updatedAt: number;
 }
 
 export class Preprocessor {
@@ -386,6 +390,10 @@ export class Preprocessor {
   private inflight = new Map<string, Promise<PreprocessResult>>();
   private loaded = false;
   private cacheGeneration = 0;
+  private readonly maxCacheEntries: number;
+  private readonly maxCacheBytes: number;
+  private readonly cacheTtlMs: number;
+  private readonly now: () => number;
 
   constructor(
     private readonly cacheFile: string,
@@ -394,8 +402,17 @@ export class Preprocessor {
       env?: NodeJS.ProcessEnv;
       timeoutMs?: number;
       helperDir?: string;
+      maxCacheEntries?: number;
+      maxCacheBytes?: number;
+      cacheTtlMs?: number;
+      now?: () => number;
     } = {},
-  ) {}
+  ) {
+    this.maxCacheEntries = deps.maxCacheEntries ?? MAX_CACHE_ENTRIES;
+    this.maxCacheBytes = deps.maxCacheBytes ?? DEFAULT_MAX_CACHE_BYTES;
+    this.cacheTtlMs = deps.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
+    this.now = deps.now ?? Date.now;
+  }
 
   configure(next: Partial<PreprocessConfig>) {
     this.config = {
@@ -455,11 +472,45 @@ export class Preprocessor {
     };
   }
 
+  private entryByteSize(key: string, entry: CacheEntry): number {
+    return Buffer.byteLength(JSON.stringify([key, entry]), "utf8");
+  }
+
+  private trimCache(now: number): boolean {
+    let changed = false;
+    let totalBytes = 0;
+    for (const [key, entry] of Array.from(this.cache.entries())) {
+      if (now - entry.updatedAt > this.cacheTtlMs) {
+        this.cache.delete(key);
+        changed = true;
+      } else {
+        totalBytes += this.entryByteSize(key, entry);
+      }
+    }
+    while (this.cache.size > this.maxCacheEntries || (this.cache.size > 0 && totalBytes > this.maxCacheBytes)) {
+      const oldest = this.cache.entries().next();
+      if (oldest.done) break;
+      const [oldestKey, oldestEntry] = oldest.value;
+      this.cache.delete(oldestKey);
+      totalBytes = Math.max(0, totalBytes - this.entryByteSize(oldestKey, oldestEntry));
+      changed = true;
+    }
+    return changed;
+  }
+
   private loadCache() {
     if (this.loaded) return;
     this.loaded = true;
     if (!existsSync(this.cacheFile)) return;
     try {
+      const now = this.now();
+      let fallbackMtime = now;
+      try {
+        const stat = statSync(this.cacheFile);
+        if (stat.isFile()) fallbackMtime = Math.min(now, stat.mtimeMs);
+      } catch {
+        // Keep now as fallback timestamp.
+      }
       const raw: unknown = JSON.parse(readFileSync(this.cacheFile, "utf8"));
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
       for (const [k, v] of Object.entries(raw)) {
@@ -470,48 +521,49 @@ export class Preprocessor {
           typeof entry.provider === "string" &&
           typeof entry.model === "string"
         ) {
+          const updatedAt =
+            typeof entry.updatedAt === "number" && Number.isFinite(entry.updatedAt)
+              ? entry.updatedAt
+              : fallbackMtime;
           this.cache.set(k, {
             text: entry.text,
             provider: entry.provider,
             model: entry.model,
+            updatedAt,
           });
         }
       }
-      while (this.cache.size > MAX_CACHE_ENTRIES) {
-        const oldest = this.cache.keys().next().value;
-        if (oldest === undefined) break;
-        this.cache.delete(oldest);
+      if (this.trimCache(now)) {
+        this.saveCache();
       }
     } catch {
       // Ignore corrupt cache files and start fresh.
     }
   }
 
-  cacheStats(): { entries: number; bytes: number } {
-    if (!existsSync(this.cacheFile)) return { entries: 0, bytes: 0 };
+  pruneCache(): { entries: number; bytes: number } {
+    if (!existsSync(this.cacheFile) && this.cache.size === 0) {
+      return { entries: 0, bytes: 0 };
+    }
+    this.loadCache();
+    const changed = this.trimCache(this.now());
+    if (changed || (this.cache.size === 0 && existsSync(this.cacheFile))) {
+      this.saveCache();
+    }
+    if (!existsSync(this.cacheFile)) {
+      return { entries: 0, bytes: 0 };
+    }
     try {
       const stat = statSync(this.cacheFile);
-      if (!stat.isFile()) return { entries: 0, bytes: 0 };
-      const raw: unknown = JSON.parse(readFileSync(this.cacheFile, "utf8"));
-      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-        return { entries: 0, bytes: stat.size };
-      }
-      let entries = 0;
-      for (const v of Object.values(raw)) {
-        if (!v || typeof v !== "object") continue;
-        const entry = v as Record<string, unknown>;
-        if (
-          typeof entry.text === "string" &&
-          typeof entry.provider === "string" &&
-          typeof entry.model === "string"
-        ) {
-          entries++;
-        }
-      }
-      return { entries, bytes: stat.size };
+      return stat.isFile() ? { entries: this.cache.size, bytes: stat.size } : { entries: 0, bytes: 0 };
     } catch {
       return { entries: 0, bytes: 0 };
     }
+  }
+
+  cacheStats(): { entries: number; bytes: number } {
+    if (!existsSync(this.cacheFile)) return { entries: 0, bytes: 0 };
+    return this.pruneCache();
   }
 
   clearCache(): { entries: number; bytes: number } {
@@ -530,10 +582,20 @@ export class Preprocessor {
 
   private saveCache() {
     try {
+      if (this.cache.size === 0) {
+        for (const target of [this.cacheFile, `${this.cacheFile}.tmp`]) {
+          try {
+            unlinkSync(target);
+          } catch {
+            // Best-effort cleanup.
+          }
+        }
+        return;
+      }
       mkdirSync(dirname(this.cacheFile), { recursive: true });
-      const data = Object.fromEntries(Array.from(this.cache.entries()).slice(-MAX_CACHE_ENTRIES));
+      const data = Object.fromEntries(Array.from(this.cache.entries()).slice(-this.maxCacheEntries));
       const tmp = `${this.cacheFile}.tmp`;
-      writeFileSync(tmp, JSON.stringify(data), "utf8");
+      writeFileSync(tmp, JSON.stringify(data), { encoding: "utf8", mode: 0o600 });
       renameSync(tmp, this.cacheFile);
     } catch {
       // Cache persistence is best-effort.
@@ -579,20 +641,30 @@ export class Preprocessor {
 
     const key = this.cacheKey(input.text);
     if (!input.test) {
+      const now = this.now();
       this.loadCache();
       const hit = this.cache.get(key);
       if (hit) {
-        this.cache.delete(key);
-        this.cache.set(key, hit);
-        return {
-          text: hit.text,
-          rewritten: true,
-          mode,
-          provider: hit.provider,
-          model: hit.model,
-          cached: true,
-          durationMs: 0,
-        };
+        if (now - hit.updatedAt > this.cacheTtlMs) {
+          this.cache.delete(key);
+          this.saveCache();
+        } else {
+          const refreshed: CacheEntry = { ...hit, updatedAt: now };
+          this.cache.delete(key);
+          this.cache.set(key, refreshed);
+          if (now - hit.updatedAt >= HIT_PERSIST_INTERVAL_MS) {
+            this.saveCache();
+          }
+          return {
+            text: hit.text,
+            rewritten: true,
+            mode,
+            provider: hit.provider,
+            model: hit.model,
+            cached: true,
+            durationMs: 0,
+          };
+        }
       }
       const existing = this.inflight.get(key);
       if (existing) return existing;
@@ -621,18 +693,16 @@ export class Preprocessor {
           generation === this.cacheGeneration &&
           Buffer.byteLength(result.text, "utf8") <= MAX_CACHE_TEXT_BYTES
         ) {
+          const now = this.now();
           this.loadCache();
           this.cache.delete(key);
           this.cache.set(key, {
             text: result.text,
             provider,
             model: result.model,
+            updatedAt: now,
           });
-          while (this.cache.size > MAX_CACHE_ENTRIES) {
-            const oldest = this.cache.keys().next().value;
-            if (oldest === undefined) break;
-            this.cache.delete(oldest);
-          }
+          this.trimCache(now);
           this.saveCache();
         }
         return {

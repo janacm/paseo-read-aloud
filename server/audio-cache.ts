@@ -17,7 +17,7 @@ const CACHE_FILE_RE = /^([0-9a-f]{64})\.json$/;
 const DEFAULT_MAX_BYTES = 100 * 1024 * 1024;
 const DEFAULT_MAX_ENTRIES = 500;
 const DEFAULT_MAX_ENTRY_BYTES = 8 * 1024 * 1024;
-const DEFAULT_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+const DEFAULT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export interface AudioDiskCacheOptions {
   maxBytes?: number;
@@ -120,8 +120,15 @@ export class AudioDiskCache {
     if (!this.indexed) this.scan(now);
   }
 
+  prune(): { entries: number; bytes: number } {
+    const now = this.now();
+    this.scan(now);
+    this.evictIfNeeded(now);
+    return { entries: this.index.size, bytes: this.totalBytes };
+  }
+
   stats(): { entries: number; bytes: number } {
-    return this.scan(this.now());
+    return this.prune();
   }
 
   clear(): { entries: number; bytes: number } {

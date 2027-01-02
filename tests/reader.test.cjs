@@ -2479,3 +2479,163 @@ test("Settings Cache UI formats disk usage, renders both buckets, and triggers c
     delete require.cache[settingsPath];
   }
 });
+
+test("AudioDiskCache defaults to a 7-day rolling window and Speech.pruneCache enforces entry budgets", () => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const crypto = require("node:crypto");
+  const { AudioDiskCache } = require("../.test-build/server/audio-cache.js");
+  const { Speech } = require("../.test-build/server/speech.js");
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ra-audio-rolling-"));
+  const cacheDir = path.join(tmpRoot, "audio-cache");
+  const modelDir = path.join(tmpRoot, "models");
+  try {
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    let now = 10_000_000;
+    const hash = (s) => crypto.createHash("sha256").update(s).digest("hex");
+    const makeClips = (label) => [{ base64: Buffer.from(label).toString("base64"), seconds: 1.0, mimeType: "audio/mpeg" }];
+
+    // Default TTL (7 days): survives day 6, expires after day 8.
+    const cache = new AudioDiskCache(cacheDir, { now: () => now });
+    const k1 = hash("rolling-1");
+    cache.set(k1, makeClips("one"));
+    now += 6 * DAY_MS;
+    assert.deepEqual(cache.get(k1), makeClips("one"));
+    // Accessing at day 6 slides expiration forward by 7 more days.
+    now += 6 * DAY_MS;
+    assert.deepEqual(cache.get(k1), makeClips("one"));
+    now += 8 * DAY_MS;
+    assert.equal(cache.prune().entries, 0);
+    assert.equal(fs.existsSync(path.join(cacheDir, `${k1}.json`)), false);
+
+    // Populate 3 entries with a larger cap, then prune down to maxEntries: 2.
+    const writer = new AudioDiskCache(cacheDir, { maxEntries: 10, now: () => now });
+    writer.set(hash("r1"), makeClips("first"));
+    now += 100;
+    writer.set(hash("r2"), makeClips("second"));
+    now += 100;
+    writer.set(hash("r3"), makeClips("third"));
+
+    const speech = new Speech(modelDir, { cacheDir, maxEntries: 2, now: () => now });
+    const pruned = speech.pruneCache();
+    assert.equal(pruned.entries, 2);
+    assert.ok(pruned.bytes > 0);
+    assert.equal(writer.get(hash("r1")), undefined, "oldest entry evicted on pruneCache");
+    assert.deepEqual(writer.get(hash("r2")), makeClips("second"));
+    assert.deepEqual(writer.get(hash("r3")), makeClips("third"));
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("Preprocessor rolling cache enforces 7-day sliding TTL, legacy migration, byte cap, and empty-file removal", async () => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const crypto = require("node:crypto");
+  const { DEFAULT_PREPROCESS_PROMPT } = require("../.test-build/shared/reader.js");
+  const { Preprocessor } = require("../.test-build/server/preprocess.js");
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ra-preprocess-rolling-"));
+  const cacheFile = path.join(tmpRoot, "rewrites.json");
+  try {
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    let now = 50 * DAY_MS;
+    const keyFor = (text) =>
+      crypto
+        .createHash("sha256")
+        .update(
+          JSON.stringify({
+            v: 1,
+            text,
+            provider: "openai",
+            baseUrl: "http://127.0.0.1:8080/v1",
+            model: "demo-model",
+            disableThinking: false,
+            prompt: DEFAULT_PREPROCESS_PROMPT,
+          }),
+        )
+        .digest("hex");
+
+    // Seed legacy rewrites.json entries without updatedAt, with file mtime 3 days old.
+    const legacyJson = {
+      [keyFor("kept")]: { text: "Kept rewrite.", provider: "openai", model: "demo-model" },
+      [keyFor("untouched")]: { text: "Untouched rewrite.", provider: "openai", model: "demo-model" },
+    };
+    fs.writeFileSync(cacheFile, JSON.stringify(legacyJson));
+    const threeDaysAgo = new Date(now - 3 * DAY_MS);
+    fs.utimesSync(cacheFile, threeDaysAgo, threeDaysAgo);
+
+    let calls = 0;
+    const pp = new Preprocessor(cacheFile, {
+      now: () => now,
+      fetch: async () => {
+        calls++;
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: `Fresh ${calls}.` } }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    });
+    pp.configure({
+      mode: "always",
+      provider: "openai",
+      baseUrl: "http://127.0.0.1:8080/v1",
+      apiKey: "",
+      model: "demo-model",
+      disableThinking: false,
+    });
+
+    // Hit "kept" at day 3 -> slides its TTL forward.
+    const keptHit = await pp.preprocess({ id: "m1", text: "kept" });
+    assert.equal(keptHit.cached, true);
+    assert.equal(keptHit.text, "Kept rewrite.");
+    assert.equal(calls, 0);
+
+    // Advance 5 days (day 8 for "untouched", day 5 for "kept"): "untouched" expires, "kept" stays.
+    now += 5 * DAY_MS;
+    assert.equal(pp.pruneCache().entries, 1);
+    const keptAgain = await pp.preprocess({ id: "m1", text: "kept" });
+    assert.equal(keptAgain.cached, true);
+    assert.equal(calls, 0);
+
+    // Advance 8 more days: all entries expire and rewrites.json is deleted cleanly.
+    now += 8 * DAY_MS;
+    assert.deepEqual(pp.pruneCache(), { entries: 0, bytes: 0 });
+    assert.equal(fs.existsSync(cacheFile), false);
+
+    // Byte cap: configure a cap large enough for 2 small entries but not 3.
+    const cappedFile = path.join(tmpRoot, "rewrites-capped.json");
+    const capped = new Preprocessor(cappedFile, {
+      now: () => now,
+      maxCacheBytes: 420,
+      fetch: async () => {
+        calls++;
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: `Rewrite ${calls} ok.` } }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    });
+    capped.configure({
+      mode: "always",
+      provider: "openai",
+      baseUrl: "http://127.0.0.1:8080/v1",
+      apiKey: "",
+      model: "demo-model",
+      disableThinking: false,
+    });
+    await capped.preprocess({ id: "c1", text: "first" });
+    now += 100;
+    await capped.preprocess({ id: "c2", text: "second" });
+    now += 100;
+    await capped.preprocess({ id: "c3", text: "third" });
+    const cappedStats = capped.cacheStats();
+    assert.ok(cappedStats.entries <= 2, `expected rolling byte cap eviction, got ${cappedStats.entries} entries (${cappedStats.bytes} B)`);
+    const callsBefore = calls;
+    await capped.preprocess({ id: "c1", text: "first" });
+    assert.equal(calls, callsBefore + 1, "evicted oldest entry must re-fetch");
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
