@@ -9,6 +9,7 @@ import {
   speakRpc,
   speechStream,
   SpeechBuffer,
+  voices,
   type AudioParts,
   type Bookmark,
   type PreprocessStatus,
@@ -111,23 +112,40 @@ export interface SidebarPresentation {
   running: boolean;
 }
 
+function loadingLabel(reading: Reading): string {
+  if (reading.statusText?.startsWith("Rewriting")) return "Rewriting...";
+  if (reading.fraction > 0) return `Buffering ${Math.round(reading.fraction * 100)}%`;
+  return "Loading...";
+}
+
 export function pillPresentation(reading: Reading | null, agentId: string): PillPresentation | null {
   if (!reading) return null;
   const running = isRunning(reading);
+  const loading = reading.phase === "loading";
   const pct = Math.round(reading.fraction * 100);
   if (reading.agent === agentId) {
     return {
       icon: running ? "Volume2" : "Headphones",
-      label: running ? `Reading ${pct}%` : reading.phase === "done" ? "Finished" : `Read Aloud ${pct}%`,
-      title: "Read Aloud: control playback or pick another reply",
+      label: loading
+        ? loadingLabel(reading)
+        : running
+          ? `Reading ${pct}%`
+          : reading.phase === "done"
+            ? "Finished"
+            : `Read Aloud ${pct}%`,
+      title: loading
+        ? reading.statusText || "Read Aloud: preparing audio..."
+        : "Read Aloud: control playback or pick another reply",
       active: running,
     };
   }
   if (running) {
     return {
       icon: "Volume2",
-      label: `Playing ${pct}%`,
-      title: "Read Aloud: playing from another chat — click to pause, stop, or jump back",
+      label: loading ? loadingLabel(reading) : `Playing ${pct}%`,
+      title: loading
+        ? reading.statusText || "Read Aloud: preparing audio..."
+        : "Read Aloud: playing from another chat — click to pause, stop, or jump back",
       active: true,
     };
   }
@@ -138,9 +156,21 @@ export function sidebarPresentation(reading: Reading | null): SidebarPresentatio
   if (!reading) return null;
   const running = isRunning(reading);
   const pct = Math.round(reading.fraction * 100);
+  const label =
+    reading.phase === "loading"
+      ? reading.statusText?.startsWith("Rewriting")
+        ? "Rewriting..."
+        : reading.fraction > 0
+          ? `Buffering · ${pct}%`
+          : "Loading audio..."
+      : running
+        ? `Reading · ${pct}%`
+        : reading.phase === "done"
+          ? "Read Aloud · Done"
+          : `Paused · ${pct}%`;
   return {
     icon: running ? "Volume2" : "Headphones",
-    label: running ? `Reading · ${pct}%` : reading.phase === "done" ? "Read Aloud · Done" : `Paused · ${pct}%`,
+    label,
     running,
   };
 }
@@ -398,7 +428,7 @@ export class Player {
     this.set({
       ...base,
       phase: "loading",
-      ...(runPreprocess ? { statusText: "Rewriting for speech..." } : {}),
+      statusText: runPreprocess ? "Rewriting for speech..." : `Loading ${voices[base.voice]}...`,
     });
     let saved: Bookmark = { fraction: 0, ...this.defaults };
     let warning: string | undefined;
@@ -488,7 +518,7 @@ export class Player {
     this.save();
     this.interrupt();
     const r = this.current;
-    this.set({ ...r, phase: "paused", word: r.word ?? estimatedWord(r.article, r.fraction) });
+    this.set({ ...r, phase: "paused", statusText: undefined, word: r.word ?? estimatedWord(r.article, r.fraction) });
   };
 
   toggle = () => {
@@ -503,7 +533,7 @@ export class Player {
     this.interrupt();
     const next = { ...this.current, fraction: clamp(fraction), detached: false, error: undefined };
     next.word = next.fraction < 1 ? estimatedWord(next.article, next.fraction) : undefined;
-    this.set({ ...next, phase: next.fraction === 1 ? "done" : "paused" });
+    this.set({ ...next, phase: next.fraction === 1 ? "done" : "paused", statusText: undefined });
     this.save();
     if (resume && next.fraction < 1) this.play(next);
   };
@@ -541,18 +571,20 @@ export class Player {
   private play(r: Reading) {
     this.interrupt();
     const revision = this.revision;
-    this.set({ ...r, phase: "loading", error: undefined });
+    this.set({ ...r, phase: "loading", statusText: `Loading ${voices[r.voice]}...`, error: undefined });
     void this.read(r, revision).catch(error => {
       if (revision !== this.revision || !this.current) return;
       for (const cancel of this.streams.values()) cancel();
-      this.set({ ...this.current, phase: "error", word: undefined,
+      this.set({ ...this.current, phase: "error", statusText: undefined, word: undefined,
         error: error instanceof Error ? error.message : "Playback failed. Please try again." });
     });
   }
 
   private async waitForClip(buffer: SpeechBuffer, index: number, revision: number) {
     if (!buffer.clips[index] && !buffer.finished) {
-      if (this.current && this.current.phase !== "loading") this.set({ ...this.current, phase: "loading" });
+      if (this.current && this.current.phase !== "loading") {
+        this.set({ ...this.current, phase: "loading", statusText: "Buffering audio..." });
+      }
       await buffer.wait(index);
     }
     if (revision !== this.revision) return;
@@ -650,7 +682,7 @@ export class Player {
           const word = (cues && timedWord(cues, position)) ?? estimatedWord(article, fraction);
           if (word === this.current.word && position - lastTick < 0.12) return;
           lastTick = position;
-          this.set({ ...this.current, phase: "playing", fraction, word });
+          this.set({ ...this.current, phase: "playing", statusText: undefined, fraction, word });
         };
         tick();
         const timer = this.progressTimer = setInterval(tick, 40);
@@ -670,7 +702,7 @@ export class Player {
       if (revision !== this.revision || !this.current) return;
       const done = bi === batches.length - 1;
       if (done) {
-        this.set({ ...this.current, fraction: 1, phase: "done", word: undefined, detached: false });
+        this.set({ ...this.current, fraction: 1, phase: "done", statusText: undefined, word: undefined, detached: false });
       } else {
         this.set({ ...this.current, fraction: batch.end / article.seconds });
       }

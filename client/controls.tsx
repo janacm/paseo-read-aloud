@@ -1,7 +1,7 @@
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useRef, useState } from "react";
-import { Platform, Pressable, Text, View, type ScrollView as NativeScrollView } from "react-native";
+import { ActivityIndicator, Platform, Pressable, Text, View, type ScrollView as NativeScrollView } from "react-native";
 import { skipSeconds, speeds, voiceOrder, voices } from "../shared/reader";
 import { clock, locate } from "./article";
 import { isRunning, type Player, type Reading } from "./player";
@@ -9,7 +9,12 @@ import { captionSpan, type ReadingWord } from "./read-along";
 
 type Theme = PluginHostProps["theme"];
 
-export function Button({ theme, label, icon, iconAfter, caption, primary, active, disabled, onPress, onHoverIn, onPressIn }: {
+function LoadingSpinner({ color, size }: { color: string; size: number }) {
+  if (ActivityIndicator) return <ActivityIndicator size="small" color={color} />;
+  return <Icon name="Loader" size={size} color={color} />;
+}
+
+export function Button({ theme, label, icon, iconAfter, caption, primary, active, disabled, loading, onPress, onHoverIn, onPressIn }: {
   theme: Theme;
   label: string;
   icon?: string;
@@ -18,6 +23,7 @@ export function Button({ theme, label, icon, iconAfter, caption, primary, active
   primary?: boolean;
   active?: boolean;
   disabled?: boolean;
+  loading?: boolean;
   onPress(): void;
   onHoverIn?(): void;
   onPressIn?(): void;
@@ -25,14 +31,14 @@ export function Button({ theme, label, icon, iconAfter, caption, primary, active
   const c = theme.colors;
   const color = primary ? c.accentForeground : active ? c.accent : c.foregroundMuted;
   return (
-    <Pressable accessibilityRole="button" accessibilityLabel={label} disabled={disabled}
+    <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={loading ? { busy: true } : undefined} disabled={disabled}
       onPress={onPress} onHoverIn={onHoverIn} onPressIn={onPressIn} style={({ pressed }) => ({
         minHeight: primary ? 44 : 36, minWidth: primary ? 44 : 34, borderRadius: 22,
         flexDirection: iconAfter ? "row-reverse" : "row", alignItems: "center", justifyContent: "center", gap: 4,
         paddingHorizontal: caption ? 9 : 0, opacity: disabled ? 0.35 : pressed ? 0.6 : 1,
         backgroundColor: primary ? c.accent : active || pressed ? c.surface2 : undefined,
       })}>
-      {icon && <Icon name={icon} size={primary ? 22 : 17} color={color} />}
+      {loading ? <LoadingSpinner color={color} size={primary ? 20 : 16} /> : icon && <Icon name={icon} size={primary ? 22 : 17} color={color} />}
       {caption && <Text style={{ fontSize: theme.fontSize?.sm ?? 13, color, fontWeight: active ? "600" : "500" }}>{caption}</Text>}
     </Pressable>
   );
@@ -238,6 +244,7 @@ export function Controls({ theme, player, reading: r, onOpenSettings, onLocated 
   const points = byChapter ? article.chapters : article.passages;
   const at = byChapter ? chapter : index;
   const running = isRunning(r);
+  const loading = r.phase === "loading";
   const seekTo = (seconds: number) => player.seek(seconds / article.seconds, running);
   const engineTag = r.provider
     ? r.provider.includes("Vertex")
@@ -248,16 +255,23 @@ export function Controls({ theme, player, reading: r, onOpenSettings, onLocated 
           ? "Chirp 3 HD"
           : r.provider
     : null;
+  const statusLine =
+    preview !== null
+      ? `Seek to ${Math.round(position * 100)}%`
+      : loading
+        ? `${r.statusText || status.loading}${position > 0 ? ` · ${Math.round(position * 100)}%` : ""}`
+        : `${status[r.phase]} · ${Math.round(position * 100)}%${engineTag ? ` · ${engineTag}` : ""}`;
   return (
     <View style={{ paddingHorizontal: 14, paddingVertical: 9, borderRadius: 14,
       borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1 }}>
       <View style={{ flexDirection: "row", gap: 6, alignItems: "center" }}>
-        <Icon name="AudioLines" color={c.accent} size={17} />
-        <Text numberOfLines={1} style={{ ...small, flex: 1 }}>
-          {preview === null
-            ? `${r.phase === "loading" && r.statusText ? r.statusText : status[r.phase]} · ${Math.round(position * 100)}%${engineTag ? ` · ${engineTag}` : ""}`
-            : `Seek to ${Math.round(position * 100)}%`}
+        {loading ? <LoadingSpinner color={c.accent} size={16} /> : <Icon name="AudioLines" color={c.accent} size={17} />}
+        <Text numberOfLines={1} style={{ ...(loading ? { color: c.accent, fontSize: small.fontSize, fontWeight: "600" } : small), flex: 1 }}>
+          {statusLine}
         </Text>
+        <Button theme={theme} label="Stop reading and save progress" icon="X" caption="Stop" onPress={player.close} />
+      </View>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4, alignItems: "center", marginTop: 2 }}>
         {(r.preprocessed || player.canPreprocess?.()) && (
           <Button
             theme={theme}
@@ -268,9 +282,8 @@ export function Controls({ theme, player, reading: r, onOpenSettings, onLocated 
             onPress={() => player.togglePreprocess?.()}
           />
         )}
-        <Button theme={theme} label="Switch voice" caption={voices[r.voice]}
+        <Button theme={theme} label="Switch voice" caption={voices[r.voice]} active={menu === "voice"}
           onPress={() => setMenu(menu === "voice" ? null : "voice")} />
-        <Button theme={theme} label="Stop reading and save progress" icon="X" caption="Stop" onPress={player.close} />
       </View>
       {part && <>
         <Caption {...{ theme, player, reading: r, index, word, onLocated }} />
@@ -286,8 +299,8 @@ export function Controls({ theme, player, reading: r, onOpenSettings, onLocated 
             onPress={() => setMenu(menu === "speed" ? null : "speed")} />
           <Button theme={theme} icon="RotateCcw" caption={`${skipSeconds}s`} label={`Back ${skipSeconds} seconds`}
             disabled={position <= 0} onPress={() => player.skip(-skipSeconds)} />
-          <Button theme={theme} primary icon={running ? "Pause" : r.phase === "done" ? "RotateCcw" : "Play"}
-            label={running ? "Pause" : r.phase === "error" ? "Retry" : r.phase === "done" ? "Replay" : "Resume"}
+          <Button theme={theme} primary loading={loading} icon={running ? "Pause" : r.phase === "done" ? "RotateCcw" : "Play"}
+            label={loading ? "Loading audio — tap to cancel" : running ? "Pause" : r.phase === "error" ? "Retry" : r.phase === "done" ? "Replay" : "Resume"}
             onPress={player.toggle} />
           <Button theme={theme} icon="RotateCw" iconAfter caption={`${skipSeconds}s`} label={`Forward ${skipSeconds} seconds`}
             disabled={position >= 1} onPress={() => player.skip(skipSeconds)} />

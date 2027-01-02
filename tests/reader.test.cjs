@@ -1828,3 +1828,100 @@ test("Player treats fish and eleven as metered voices (no prewarm, no speechStre
     assert.equal(requested.length, 0, `${voice} must skip hover prewarm`);
   }
 });
+
+test("loading feedback shows stage labels in pills/sidebar and spinners in Controls", async () => {
+  const baseReading = {
+    ...initialBookmark,
+    id: "load-test",
+    agent: "agent-a",
+    article: prepare("First line. Second line."),
+    phase: "loading",
+    fraction: 0,
+    statusText: "Rewriting for speech...",
+  };
+  assert.equal(pillPresentation(baseReading, "agent-a").label, "Rewriting...");
+  assert.equal(pillPresentation(baseReading, "agent-b").label, "Rewriting...");
+  assert.equal(sidebarPresentation(baseReading).label, "Rewriting...");
+
+  const initLoad = { ...baseReading, statusText: "Loading ElevenLabs · OpenAI TTS..." };
+  assert.equal(pillPresentation(initLoad, "agent-a").label, "Loading...");
+  assert.equal(pillPresentation(initLoad, "agent-b").label, "Loading...");
+  assert.equal(sidebarPresentation(initLoad).label, "Loading audio...");
+
+  const midBuffer = { ...baseReading, fraction: 0.5, statusText: "Buffering audio..." };
+  assert.equal(pillPresentation(midBuffer, "agent-a").label, "Buffering 50%");
+  assert.equal(sidebarPresentation(midBuffer).label, "Buffering · 50%");
+
+  // Player sets stage statusText on select, clears on playing, and marks buffering while waiting for slow clip.
+  const { host, plays, saved } = fakeHost();
+  saved.set("slow-load", { voice: "eleven", speed: 1, fraction: 0 });
+  const resolvers = [];
+  const origRpc = host.rpc;
+  host.rpc = (c, i) => {
+    if (c === progressRpc) return origRpc(c, i);
+    return new Promise((resolve) => resolvers.push(() => resolve([{
+      base64: Buffer.from(i.text).toString("base64"),
+      seconds: 2,
+      mimeType: "audio/mpeg",
+    }])));
+  };
+  const p = new Player(host);
+  await p.select({ id: "slow-load", agent: "agent-a", text: "Line one.\nLine two." });
+  await next();
+  assert.equal(p.snapshot().phase, "loading");
+  assert.match(p.snapshot().statusText, /Loading ElevenLabs/);
+
+  // Resolve clip 0 so playback starts; statusText clears.
+  resolvers[0]();
+  await next();
+  await next();
+  assert.equal(p.snapshot().phase, "playing");
+  assert.equal(p.snapshot().statusText, undefined);
+
+  // Finish clip 0 while clip 1 is still unresolved -> transitions to Buffering audio...
+  plays[0].resolve();
+  await next();
+  await next();
+  assert.equal(p.snapshot().phase, "loading");
+  assert.equal(p.snapshot().statusText, "Buffering audio...");
+  p.close();
+
+  // Controls renders ActivityIndicator in header + primary button while loading, and Pause icon while playing.
+  const Module = require("node:module");
+  const load = Module._load;
+  const react = require("react");
+  const path = require.resolve("../.test-build/client/controls.js");
+  function renderNodes(reading) {
+    const nodes = [];
+    function mount(el) {
+      if (Array.isArray(el)) return el.forEach(mount);
+      if (!el?.props) return;
+      if (typeof el.type === "function") return mount(el.type(el.props));
+      nodes.push(el);
+      mount(el.props.children);
+    }
+    Module._load = (request, ...args) => {
+      if (request === "react") return { ...react, useRef: (cur) => ({ current: cur }), useState: (init) => [init, () => {}] };
+      if (request === "react-native") return { ActivityIndicator: "ActivityIndicator", View: "View", Text: "Text", Pressable: "Pressable", Platform: { OS: "ios" } };
+      if (request === "@getpaseo/plugin/client/ui") return { ScrollView: "HostScrollView", Icon: "Icon" };
+      return load(request, ...args);
+    };
+    try {
+      delete require.cache[path];
+      const { Controls } = require(path);
+      mount(Controls({ theme: { colors: { accent: "#00f", accentForeground: "#fff" } }, player: { snapshot: () => reading, canPreprocess: () => false }, reading }));
+      return nodes;
+    } finally {
+      Module._load = load;
+      delete require.cache[path];
+    }
+  }
+
+  const loadingNodes = renderNodes(initLoad);
+  assert.equal(loadingNodes.filter((n) => n.type === "ActivityIndicator").length, 2, "header and primary button show spinners while loading");
+  assert.ok(loadingNodes.some((n) => n.type === "Text" && String(n.props.children).includes("Loading ElevenLabs")));
+
+  const playingNodes = renderNodes({ ...initLoad, phase: "playing", statusText: undefined });
+  assert.equal(playingNodes.filter((n) => n.type === "ActivityIndicator").length, 0);
+  assert.ok(playingNodes.some((n) => n.type === "Icon" && n.props.name === "Pause"));
+});
