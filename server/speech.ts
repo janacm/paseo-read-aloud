@@ -6,8 +6,57 @@ import { existsSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { audio, SpeechBuffer, type AudioParts, type speakRpc } from "../shared/reader";
+import {
+  audio,
+  DEFAULT_ELEVENLABS_TTS_MODEL,
+  DEFAULT_ELEVENLABS_VOICE_ID,
+  DEFAULT_FISH_TTS_MODEL,
+  SpeechBuffer,
+  type AudioParts,
+  type speakRpc,
+} from "../shared/reader";
 import { worker } from "./worker";
+
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+
+export function validateOpenAiSpeechUrl(rawUrl: string): {
+  endpoint: string;
+  hostname: string;
+  isLoopback: boolean;
+} {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    throw new Error("OpenAI-compatible TTS base URL is not configured.");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error("Invalid OpenAI-compatible TTS base URL.");
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error("TTS base URL must use https:// (or http:// for loopback addresses).");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("TTS base URL must not contain embedded credentials.");
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  const isLoopback = LOOPBACK_HOSTS.has(hostname);
+  if (parsed.protocol === "http:" && !isLoopback) {
+    throw new Error(
+      "Remote TTS endpoints must use https://. Plain http:// is allowed only for localhost/127.0.0.1/[::1].",
+    );
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  parsed.pathname = cleanPath.endsWith("/audio/speech")
+    ? cleanPath
+    : `${cleanPath}/audio/speech`;
+  return {
+    endpoint: parsed.toString(),
+    hostname,
+    isLoopback,
+  };
+}
 
 function ensureWorkerScriptPath(): string {
   const hash = createHash("sha256").update(worker).digest("hex").slice(0, 16);
@@ -37,6 +86,14 @@ export interface SpeechConfig {
   googleCloudApiKey: string;
   geminiApiKey: string;
   geminiModel: string;
+  openaiTtsBaseUrl: string;
+  openaiTtsApiKey: string;
+  openaiTtsFishModel: string;
+  openaiTtsFishVoice: string;
+  openaiTtsElevenModel: string;
+  openaiTtsElevenVoice: string;
+  openaiTtsCustomModel: string;
+  openaiTtsCustomVoice: string;
 }
 
 export class Speech {
@@ -49,6 +106,14 @@ export class Speech {
     googleCloudApiKey: "",
     geminiApiKey: "",
     geminiModel: "gemini-3.8-flash-tts",
+    openaiTtsBaseUrl: "",
+    openaiTtsApiKey: "",
+    openaiTtsFishModel: DEFAULT_FISH_TTS_MODEL,
+    openaiTtsFishVoice: "",
+    openaiTtsElevenModel: DEFAULT_ELEVENLABS_TTS_MODEL,
+    openaiTtsElevenVoice: DEFAULT_ELEVENLABS_VOICE_ID,
+    openaiTtsCustomModel: "",
+    openaiTtsCustomVoice: "",
   };
   private configVersion = 0;
 
@@ -60,12 +125,24 @@ export class Speech {
       googleCloudApiKey: (next.googleCloudApiKey ?? this.config.googleCloudApiKey).trim(),
       geminiApiKey: (next.geminiApiKey ?? this.config.geminiApiKey).trim(),
       geminiModel: (next.geminiModel ?? this.config.geminiModel).trim() || "gemini-3.8-flash-tts",
+      openaiTtsBaseUrl: (next.openaiTtsBaseUrl ?? this.config.openaiTtsBaseUrl).trim(),
+      openaiTtsApiKey: (next.openaiTtsApiKey ?? this.config.openaiTtsApiKey).trim(),
+      openaiTtsFishModel:
+        (next.openaiTtsFishModel ?? this.config.openaiTtsFishModel).trim() || DEFAULT_FISH_TTS_MODEL,
+      openaiTtsFishVoice: (next.openaiTtsFishVoice ?? this.config.openaiTtsFishVoice).trim(),
+      openaiTtsElevenModel:
+        (next.openaiTtsElevenModel ?? this.config.openaiTtsElevenModel).trim() ||
+        DEFAULT_ELEVENLABS_TTS_MODEL,
+      openaiTtsElevenVoice:
+        (next.openaiTtsElevenVoice ?? this.config.openaiTtsElevenVoice).trim() ||
+        DEFAULT_ELEVENLABS_VOICE_ID,
+      openaiTtsCustomModel: (next.openaiTtsCustomModel ?? this.config.openaiTtsCustomModel).trim(),
+      openaiTtsCustomVoice: (next.openaiTtsCustomVoice ?? this.config.openaiTtsCustomVoice).trim(),
     };
-    if (
-      merged.googleCloudApiKey === this.config.googleCloudApiKey &&
-      merged.geminiApiKey === this.config.geminiApiKey &&
-      merged.geminiModel === this.config.geminiModel
-    ) {
+    const unchanged = (Object.keys(merged) as Array<keyof SpeechConfig>).every(
+      (key) => merged[key] === this.config[key],
+    );
+    if (unchanged) {
       return;
     }
     this.config = merged;

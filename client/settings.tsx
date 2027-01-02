@@ -18,6 +18,12 @@ import { useQuery } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Text, View } from "react-native";
 import {
+  DEFAULT_ELEVENLABS_TTS_MODEL,
+  DEFAULT_ELEVENLABS_VOICE_ID,
+  DEFAULT_FISH_TTS_MODEL,
+  elevenLabsTtsModels,
+  elevenLabsVoicePresets,
+  fishTtsModels,
   paseoProvidersRpc,
   preprocessRpc,
   progressRpc,
@@ -32,6 +38,48 @@ import { stopAllWebAudio, webOutput } from "./web";
 type VoiceSettingsState = Extract<SettingsState<typeof voiceSettings.schema>, { status: "ready" }>;
 
 const DEFAULT_VALUE = "__default";
+const CUSTOM_VALUE = "__custom";
+const CHEAPER_INFERENCE_BASE_URL = "https://api.cheaperinference.com/v1";
+const OPENAI_BASE_URL = "https://api.openai.com/v1";
+
+type OpenAiTtsPreset = "none" | "cheaper-inference" | "openai" | "custom";
+
+function inferOpenAiTtsPreset(baseUrl: string): OpenAiTtsPreset {
+  const clean = baseUrl.trim().replace(/\/+$/, "");
+  if (!clean) return "none";
+  if (clean === CHEAPER_INFERENCE_BASE_URL) return "cheaper-inference";
+  if (clean === OPENAI_BASE_URL) return "openai";
+  return "custom";
+}
+
+const openaiTtsPresetOptions = [
+  { label: "Not configured", value: "none" },
+  { label: "Cheaper Inference (api.cheaperinference.com)", value: "cheaper-inference" },
+  { label: "OpenAI (api.openai.com)", value: "openai" },
+  { label: "Custom OpenAI-compatible endpoint", value: "custom" },
+] as const satisfies ReadonlyArray<{ label: string; value: OpenAiTtsPreset }>;
+
+const fishModelOptionsBase = fishTtsModels.map((model) => ({
+  label:
+    model === "s3-pro"
+      ? "s3-pro (default)"
+      : model === "s3-pro-free"
+        ? "s3-pro-free (free tier)"
+        : model,
+  value: model,
+}));
+
+const elevenModelOptionsBase = elevenLabsTtsModels.map((model) => ({
+  label: model === "eleven-v4-turbo" ? "eleven-v4-turbo (default)" : model,
+  value: model,
+}));
+
+const elevenVoiceSelectOptions = [
+  ...elevenLabsVoicePresets.map((p) => ({ label: p.label, value: p.value })),
+  { label: "Custom voice ID...", value: CUSTOM_VALUE },
+];
+
+type AuditionVoice = "aoede" | "sulafat" | "leda" | "fish" | "eleven" | "openai";
 
 const SAMPLE_PREPROCESS_TEXT = [
   "## Deployment summary",
@@ -88,6 +136,31 @@ function VoiceSettingsForm({
   const [geminiApiKey, setGeminiApiKey] = useState(settings.values.geminiApiKey);
   const [geminiModel, setGeminiModel] = useState<GeminiTtsModel>(settings.values.geminiModel);
 
+  const [openaiTtsBaseUrl, setOpenaiTtsBaseUrl] = useState(settings.values.openaiTtsBaseUrl);
+  const [openaiTtsApiKey, setOpenaiTtsApiKey] = useState(settings.values.openaiTtsApiKey);
+  const [openaiTtsFishModel, setOpenaiTtsFishModel] = useState(settings.values.openaiTtsFishModel);
+  const [openaiTtsFishVoice, setOpenaiTtsFishVoice] = useState(settings.values.openaiTtsFishVoice);
+  const [openaiTtsElevenModel, setOpenaiTtsElevenModel] = useState(
+    settings.values.openaiTtsElevenModel,
+  );
+  const [openaiTtsElevenVoice, setOpenaiTtsElevenVoice] = useState(
+    settings.values.openaiTtsElevenVoice,
+  );
+  const [openaiTtsCustomModel, setOpenaiTtsCustomModel] = useState(
+    settings.values.openaiTtsCustomModel,
+  );
+  const [openaiTtsCustomVoice, setOpenaiTtsCustomVoice] = useState(
+    settings.values.openaiTtsCustomVoice,
+  );
+  const [elevenCustomVoiceMode, setElevenCustomVoiceMode] = useState(
+    () =>
+      Boolean(settings.values.openaiTtsElevenVoice) &&
+      !elevenLabsVoicePresets.some((p) => p.value === settings.values.openaiTtsElevenVoice),
+  );
+  const [openaiTtsPresetChoice, setOpenaiTtsPresetChoice] = useState<OpenAiTtsPreset>(() =>
+    inferOpenAiTtsPreset(settings.values.openaiTtsBaseUrl),
+  );
+
   const [preprocessMode, setPreprocessMode] = useState<PreprocessMode>(settings.values.preprocessMode);
   const [preprocessProvider, setPreprocessProvider] = useState<PreprocessProvider>(
     settings.values.preprocessProvider,
@@ -115,8 +188,9 @@ function VoiceSettingsForm({
   );
   const [preprocessPrompt, setPreprocessPrompt] = useState(settings.values.preprocessPrompt);
 
-  const [testingVoice, setTestingVoice] = useState<"aoede" | "sulafat" | "leda" | null>(null);
+  const [testingVoice, setTestingVoice] = useState<AuditionVoice | null>(null);
   const [testStatus, setTestStatus] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
+  const [openaiTestStatus, setOpenaiTestStatus] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
   const [testingRewrite, setTestingRewrite] = useState(false);
   const [rewriteStatus, setRewriteStatus] = useState<{
     tone: "ok" | "error";
@@ -128,6 +202,19 @@ function VoiceSettingsForm({
     setGoogleCloudApiKey(settings.values.googleCloudApiKey);
     setGeminiApiKey(settings.values.geminiApiKey);
     setGeminiModel(settings.values.geminiModel);
+    setOpenaiTtsBaseUrl(settings.values.openaiTtsBaseUrl);
+    setOpenaiTtsPresetChoice(inferOpenAiTtsPreset(settings.values.openaiTtsBaseUrl));
+    setOpenaiTtsApiKey(settings.values.openaiTtsApiKey);
+    setOpenaiTtsFishModel(settings.values.openaiTtsFishModel);
+    setOpenaiTtsFishVoice(settings.values.openaiTtsFishVoice);
+    setOpenaiTtsElevenModel(settings.values.openaiTtsElevenModel);
+    setOpenaiTtsElevenVoice(settings.values.openaiTtsElevenVoice);
+    setElevenCustomVoiceMode(
+      Boolean(settings.values.openaiTtsElevenVoice) &&
+        !elevenLabsVoicePresets.some((p) => p.value === settings.values.openaiTtsElevenVoice),
+    );
+    setOpenaiTtsCustomModel(settings.values.openaiTtsCustomModel);
+    setOpenaiTtsCustomVoice(settings.values.openaiTtsCustomVoice);
     setPreprocessMode(settings.values.preprocessMode);
     setPreprocessProvider(settings.values.preprocessProvider);
     setPreprocessBaseUrl(settings.values.preprocessBaseUrl);
@@ -155,6 +242,14 @@ function VoiceSettingsForm({
       googleCloudApiKey: googleCloudApiKey.trim(),
       geminiApiKey: geminiApiKey.trim(),
       geminiModel,
+      openaiTtsBaseUrl: openaiTtsBaseUrl.trim(),
+      openaiTtsApiKey: openaiTtsApiKey.trim(),
+      openaiTtsFishModel: openaiTtsFishModel.trim() || DEFAULT_FISH_TTS_MODEL,
+      openaiTtsFishVoice: openaiTtsFishVoice.trim(),
+      openaiTtsElevenModel: openaiTtsElevenModel.trim() || DEFAULT_ELEVENLABS_TTS_MODEL,
+      openaiTtsElevenVoice: openaiTtsElevenVoice.trim() || DEFAULT_ELEVENLABS_VOICE_ID,
+      openaiTtsCustomModel: openaiTtsCustomModel.trim(),
+      openaiTtsCustomVoice: openaiTtsCustomVoice.trim(),
       preprocessMode,
       preprocessProvider,
       preprocessBaseUrl: preprocessBaseUrl.trim(),
@@ -172,6 +267,14 @@ function VoiceSettingsForm({
       googleCloudApiKey,
       geminiApiKey,
       geminiModel,
+      openaiTtsBaseUrl,
+      openaiTtsApiKey,
+      openaiTtsFishModel,
+      openaiTtsFishVoice,
+      openaiTtsElevenModel,
+      openaiTtsElevenVoice,
+      openaiTtsCustomModel,
+      openaiTtsCustomVoice,
       preprocessMode,
       preprocessProvider,
       preprocessBaseUrl,
@@ -192,6 +295,14 @@ function VoiceSettingsForm({
     googleCloudApiKey.trim() !== v.googleCloudApiKey ||
     geminiApiKey.trim() !== v.geminiApiKey ||
     geminiModel !== v.geminiModel ||
+    openaiTtsBaseUrl.trim() !== v.openaiTtsBaseUrl ||
+    openaiTtsApiKey.trim() !== v.openaiTtsApiKey ||
+    (openaiTtsFishModel.trim() || DEFAULT_FISH_TTS_MODEL) !== v.openaiTtsFishModel ||
+    openaiTtsFishVoice.trim() !== v.openaiTtsFishVoice ||
+    (openaiTtsElevenModel.trim() || DEFAULT_ELEVENLABS_TTS_MODEL) !== v.openaiTtsElevenModel ||
+    (openaiTtsElevenVoice.trim() || DEFAULT_ELEVENLABS_VOICE_ID) !== v.openaiTtsElevenVoice ||
+    openaiTtsCustomModel.trim() !== v.openaiTtsCustomModel ||
+    openaiTtsCustomVoice.trim() !== v.openaiTtsCustomVoice ||
     preprocessMode !== v.preprocessMode ||
     preprocessProvider !== v.preprocessProvider ||
     preprocessBaseUrl.trim() !== v.preprocessBaseUrl ||
@@ -213,6 +324,7 @@ function VoiceSettingsForm({
     const ok = await settings.save(buildNextValues(), settings.revision);
     if (ok) {
       setTestStatus(null);
+      setOpenaiTestStatus(null);
       setRewriteStatus(null);
       onSettingsSaved?.();
       toast.show("Read Aloud settings saved.");
@@ -221,15 +333,17 @@ function VoiceSettingsForm({
   }, [settings, buildNextValues, onSettingsSaved, toast]);
 
   const handleTest = useCallback(
-    async (voice: "aoede" | "sulafat" | "leda") => {
+    async (voice: AuditionVoice) => {
       if (testingVoice) return;
+      const isOpenAiVoice = voice === "fish" || voice === "eleven" || voice === "openai";
+      const setStatus = isOpenAiVoice ? setOpenaiTestStatus : setTestStatus;
       setTestingVoice(voice);
-      setTestStatus(null);
+      setStatus(null);
       try {
         if (dirty) {
           const saved = await settings.save(buildNextValues(), settings.revision);
           if (!saved) {
-            setTestStatus({ tone: "error", text: "Save settings before testing." });
+            setStatus({ tone: "error", text: "Save settings before testing." });
             return;
           }
           onSettingsSaved?.();
@@ -239,7 +353,13 @@ function VoiceSettingsForm({
             ? "Hi! This is Aoede, breezy and natural for your Paseo replies."
             : voice === "sulafat"
               ? "Hi! This is Sulafat, warm and gentle for your Paseo replies."
-              : "Hi! This is Leda, bright and clear for your Paseo replies.";
+              : voice === "leda"
+                ? "Hi! This is Leda, bright and clear for your Paseo replies."
+                : voice === "fish"
+                  ? "Hi! This is Fish Audio via your OpenAI-compatible TTS endpoint."
+                  : voice === "eleven"
+                    ? "Hi! This is ElevenLabs via your OpenAI-compatible TTS endpoint."
+                    : "Hi! This is your custom OpenAI-compatible text-to-speech voice.";
         const clips = await speak({
           voice,
           speed: 1,
@@ -257,18 +377,18 @@ function VoiceSettingsForm({
         } else if (playAudio) {
           void playAudio({ base64: first.base64, mimeType: first.mimeType });
         }
-        // Make this Google HD voice the default for new replies once verified.
+        // Make this voice the default for new replies once verified.
         void saveProgress({
           id: "__settings_default__",
           save: { fraction: 0, voice, speed: 1 },
         }).catch(() => {});
-        setTestStatus({
+        setStatus({
           tone: "ok",
-          text: `Playing via ${first.provider ?? "Google HD"} — set as default voice.`,
+          text: `Playing via ${first.provider ?? (isOpenAiVoice ? "OpenAI TTS" : "Google HD")} — set as default voice.`,
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        setTestStatus({ tone: "error", text: msg });
+        setStatus({ tone: "error", text: msg });
       } finally {
         setTestingVoice(null);
       }
@@ -336,6 +456,32 @@ function VoiceSettingsForm({
     : settings.values.geminiApiKey.trim()
       ? `Gemini TTS (${settings.values.geminiModel})`
       : "Not configured yet (Umbriel / Gacrux will fall back to Edge)";
+
+  const fishModelOptions = useMemo(() => {
+    const trimmed = openaiTtsFishModel.trim();
+    if (trimmed && !(fishTtsModels as readonly string[]).includes(trimmed)) {
+      return [...fishModelOptionsBase, { label: `${trimmed} (saved)`, value: trimmed }];
+    }
+    return fishModelOptionsBase;
+  }, [openaiTtsFishModel]);
+
+  const elevenModelOptions = useMemo(() => {
+    const trimmed = openaiTtsElevenModel.trim();
+    if (trimmed && !(elevenLabsTtsModels as readonly string[]).includes(trimmed)) {
+      return [...elevenModelOptionsBase, { label: `${trimmed} (saved)`, value: trimmed }];
+    }
+    return elevenModelOptionsBase;
+  }, [openaiTtsElevenModel]);
+
+  const selectedElevenVoicePreset = elevenCustomVoiceMode
+    ? CUSTOM_VALUE
+    : elevenLabsVoicePresets.some((p) => p.value === openaiTtsElevenVoice.trim())
+      ? openaiTtsElevenVoice.trim()
+      : CUSTOM_VALUE;
+
+  const activeOpenAiTtsRoute = openaiTtsBaseUrl.trim()
+    ? `${openaiTtsBaseUrl.trim()} · Fish: ${openaiTtsFishModel.trim() || DEFAULT_FISH_TTS_MODEL} · ElevenLabs: ${openaiTtsElevenModel.trim() || DEFAULT_ELEVENLABS_TTS_MODEL}`
+    : "Not configured yet (Fish / ElevenLabs / Custom will fall back to Edge)";
 
   const paseoProviders = providersQuery.data?.providers ?? [];
   const selectedPaseoProvider = paseoProviders.find((p) => p.id === preprocessPaseoProvider);
@@ -469,6 +615,165 @@ function VoiceSettingsForm({
         ) : null}
       </SettingsSection>
 
+      <SettingsSection title="OpenAI-Compatible TTS (Cheaper Inference · ElevenLabs · Fish)">
+        <SettingsCard>
+          <SettingsSelect
+            label="Endpoint preset"
+            hint="Use Cheaper Inference to access Fish Audio (s3-pro, drama-3) and ElevenLabs (eleven-v4-turbo) through one OpenAI-compatible key."
+            value={openaiTtsPresetChoice}
+            options={openaiTtsPresetOptions}
+            disabled={settings.saving}
+            onValueChange={(value) => {
+              const preset = value as OpenAiTtsPreset;
+              setOpenaiTtsPresetChoice(preset);
+              if (preset === "none") setOpenaiTtsBaseUrl("");
+              else if (preset === "cheaper-inference") setOpenaiTtsBaseUrl(CHEAPER_INFERENCE_BASE_URL);
+              else if (preset === "openai") setOpenaiTtsBaseUrl(OPENAI_BASE_URL);
+            }}
+          />
+          <SettingsInput
+            key={`oatt-url-${settings.revision}-${openaiTtsPresetChoice}`}
+            label="Base URL"
+            hint="Remote endpoints must use https://. Plain http:// is allowed only for localhost/127.0.0.1/[::1]."
+            placeholder={CHEAPER_INFERENCE_BASE_URL}
+            initialValue={openaiTtsBaseUrl}
+            onChangeText={(next) => {
+              setOpenaiTtsBaseUrl(next);
+              setOpenaiTtsPresetChoice(inferOpenAiTtsPreset(next));
+            }}
+            disabled={settings.saving}
+          />
+          <SettingsInput
+            key={`oatt-key-${settings.revision}`}
+            label="API key"
+            hint="Optional when CHEAPER_INFERENCE_API_KEY (for api.cheaperinference.com) or OPENAI_API_KEY (for api.openai.com) is set in the daemon environment, or for loopback servers."
+            placeholder="ci_... / sk-..."
+            initialValue={openaiTtsApiKey}
+            onChangeText={setOpenaiTtsApiKey}
+            secureTextEntry
+            disabled={settings.saving}
+          />
+          <SettingsSelect
+            label="Fish Audio model"
+            hint="Use s3-pro-free for zero-cost testing or s3-pro / drama-3 for Fish voices."
+            value={openaiTtsFishModel.trim() || DEFAULT_FISH_TTS_MODEL}
+            options={fishModelOptions}
+            disabled={settings.saving}
+            onValueChange={setOpenaiTtsFishModel}
+          />
+          <SettingsInput
+            key={`oatt-fish-voice-${settings.revision}`}
+            label="Fish voice ID (optional)"
+            hint="Leave blank to use the model's default voice, or paste a Fish reference ID (e.g. Adrian: bf322df2096a46f18c579d0baa36f41d)."
+            placeholder="Default model voice"
+            initialValue={openaiTtsFishVoice}
+            onChangeText={setOpenaiTtsFishVoice}
+            disabled={settings.saving}
+          />
+          <SettingsSelect
+            label="ElevenLabs model"
+            hint="Default: eleven-v4-turbo."
+            value={openaiTtsElevenModel.trim() || DEFAULT_ELEVENLABS_TTS_MODEL}
+            options={elevenModelOptions}
+            disabled={settings.saving}
+            onValueChange={setOpenaiTtsElevenModel}
+          />
+          <SettingsSelect
+            label="ElevenLabs voice"
+            hint="Pick a preset or choose Custom voice ID to paste any 20-character ElevenLabs voice ID."
+            value={selectedElevenVoicePreset}
+            options={elevenVoiceSelectOptions}
+            disabled={settings.saving}
+            onValueChange={(value) => {
+              if (value === CUSTOM_VALUE) {
+                setElevenCustomVoiceMode(true);
+              } else {
+                setElevenCustomVoiceMode(false);
+                setOpenaiTtsElevenVoice(value);
+              }
+            }}
+          />
+          {selectedElevenVoicePreset === CUSTOM_VALUE ? (
+            <SettingsInput
+              key={`oatt-eleven-voice-${settings.revision}`}
+              label="Custom ElevenLabs voice ID"
+              hint="Default Sarah ID: EXAVITQu4vr4xnSDxMaL."
+              placeholder={DEFAULT_ELEVENLABS_VOICE_ID}
+              initialValue={openaiTtsElevenVoice}
+              onChangeText={setOpenaiTtsElevenVoice}
+              disabled={settings.saving}
+            />
+          ) : null}
+          <SettingsInput
+            key={`oatt-custom-model-${settings.revision}`}
+            label="Custom TTS model (optional)"
+            hint="Used by the Custom · OpenAI TTS voice (e.g. inworld-tts-2-flash, tts-1, grok-tts)."
+            placeholder="inworld-tts-2-flash"
+            initialValue={openaiTtsCustomModel}
+            onChangeText={setOpenaiTtsCustomModel}
+            disabled={settings.saving}
+          />
+          <SettingsInput
+            key={`oatt-custom-voice-${settings.revision}`}
+            label="Custom TTS voice (optional)"
+            hint="Leave blank to omit the voice field."
+            placeholder="Ashley / alloy"
+            initialValue={openaiTtsCustomVoice}
+            onChangeText={setOpenaiTtsCustomVoice}
+            disabled={settings.saving}
+          />
+          <SettingsAction
+            label={dirty ? "Unsaved changes" : "Settings are up to date"}
+            actionLabel={settings.saving ? "Saving..." : "Save"}
+            disabled={settings.saving || !dirty}
+            onPress={() => void handleSave()}
+          />
+        </SettingsCard>
+
+        <SettingsCard>
+          <SettingsRow label="Active OpenAI TTS">
+            <Text numberOfLines={2} style={mutedStyle}>{activeOpenAiTtsRoute}</Text>
+          </SettingsRow>
+          <SettingsAction
+            label="Audition Fish Audio"
+            hint="Saves pending changes, plays a short clip via your Fish model, and sets Fish as default."
+            actionLabel={testingVoice === "fish" ? "Synthesizing..." : "Test Fish"}
+            disabled={Boolean(testingVoice) || settings.saving || !openaiTtsBaseUrl.trim()}
+            onPress={() => void handleTest("fish")}
+          />
+          <SettingsAction
+            label="Audition ElevenLabs"
+            hint="Saves pending changes, plays a short clip via your ElevenLabs model, and sets ElevenLabs as default."
+            actionLabel={testingVoice === "eleven" ? "Synthesizing..." : "Test ElevenLabs"}
+            disabled={Boolean(testingVoice) || settings.saving || !openaiTtsBaseUrl.trim()}
+            onPress={() => void handleTest("eleven")}
+          />
+          <SettingsAction
+            label="Audition Custom OpenAI TTS"
+            hint="Saves pending changes, plays a short clip via your custom model, and sets Custom as default."
+            actionLabel={testingVoice === "openai" ? "Synthesizing..." : "Test Custom"}
+            disabled={
+              Boolean(testingVoice) ||
+              settings.saving ||
+              !openaiTtsBaseUrl.trim() ||
+              !openaiTtsCustomModel.trim()
+            }
+            onPress={() => void handleTest("openai")}
+          />
+        </SettingsCard>
+
+        {openaiTestStatus ? (
+          <View style={{ paddingHorizontal: 4 }}>
+            <Text
+              accessibilityRole={openaiTestStatus.tone === "error" ? "alert" : undefined}
+              style={openaiTestStatus.tone === "error" ? errStyle : okStyle}
+            >
+              {openaiTestStatus.text}
+            </Text>
+          </View>
+        ) : null}
+      </SettingsSection>
+
       <SettingsSection title="Speech Pre-processing (LLM)">
         <SettingsCard>
           <SettingsSelect
@@ -511,7 +816,7 @@ function VoiceSettingsForm({
               <SettingsInput
                 key={`oa-key-${settings.revision}`}
                 label="API key"
-                hint="Optional when NVIDIA_API_KEY (for integrate.api.nvidia.com) or OPENAI_API_KEY (for api.openai.com) is set in the daemon environment, or for loopback servers."
+                hint="Optional when NVIDIA_API_KEY (for integrate.api.nvidia.com), CHEAPER_INFERENCE_API_KEY (for api.cheaperinference.com), or OPENAI_API_KEY (for api.openai.com) is set in the daemon environment, or for loopback servers."
                 placeholder="nvapi-... / sk-..."
                 initialValue={preprocessApiKey}
                 onChangeText={setPreprocessApiKey}

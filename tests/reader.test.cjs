@@ -1585,3 +1585,232 @@ test("Player pre-processing stays off by default, toggles Spoken/Original, and h
   assert.match(player.snapshot().warning, /offline/);
   player.close();
 });
+
+test("normalizeVoice and voice helpers support fish, eleven, and openai voices", () => {
+  const {
+    isGoogleVoice,
+    isMeteredVoice,
+    isOpenAiTtsVoice,
+    voiceOrder,
+    voices,
+  } = require("../.test-build/shared/reader.js");
+  for (const id of ["fish", "eleven", "openai"]) {
+    assert.equal(normalizeVoice(id), id);
+    assert.ok(voiceOrder.includes(id));
+    assert.equal(typeof voices[id], "string");
+    assert.equal(isOpenAiTtsVoice(id), true);
+    assert.equal(isGoogleVoice(id), false);
+    assert.equal(isMeteredVoice(id), true);
+  }
+  assert.equal(isMeteredVoice("ava"), false);
+  assert.equal(isMeteredVoice("local"), false);
+});
+
+test("validateOpenAiSpeechUrl enforces HTTPS remotely, allows loopback HTTP, rejects credentials", () => {
+  const { validateOpenAiSpeechUrl } = require("../.test-build/server/speech.js");
+  assert.equal(
+    validateOpenAiSpeechUrl("https://api.cheaperinference.com/v1/").endpoint,
+    "https://api.cheaperinference.com/v1/audio/speech",
+  );
+  assert.equal(
+    validateOpenAiSpeechUrl("https://api.openai.com/v1/audio/speech").endpoint,
+    "https://api.openai.com/v1/audio/speech",
+  );
+  assert.equal(validateOpenAiSpeechUrl("http://127.0.0.1:8765/v1").isLoopback, true);
+  assert.equal(validateOpenAiSpeechUrl("http://localhost:8765/v1").isLoopback, true);
+  assert.equal(validateOpenAiSpeechUrl("http://[::1]:8765/v1").isLoopback, true);
+  assert.throws(() => validateOpenAiSpeechUrl("http://api.cheaperinference.com/v1"), /https/i);
+  assert.throws(() => validateOpenAiSpeechUrl("https://user:pass@example.com/v1"), /credentials/i);
+  assert.throws(() => validateOpenAiSpeechUrl(""), /not configured/i);
+});
+
+test("Preprocessor scopes CHEAPER_INFERENCE_API_KEY strictly to api.cheaperinference.com", async () => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const { Preprocessor } = require("../.test-build/server/preprocess.js");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ra-preprocess-ci-"));
+  try {
+    const calls = [];
+    const pp = new Preprocessor(path.join(tmpDir, "rewrites.json"), {
+      fetch: async (url, init) => {
+        calls.push({ url, headers: init.headers });
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: "Spoken CI script." } }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+      env: { CHEAPER_INFERENCE_API_KEY: "ci-test-key" },
+    });
+    pp.configure({
+      mode: "always",
+      provider: "openai",
+      baseUrl: "https://other.example.com/v1",
+      apiKey: "",
+      model: "demo-model",
+      disableThinking: false,
+    });
+    assert.equal(pp.status().configured, false, "CHEAPER_INFERENCE_API_KEY must not leak to unrelated hosts");
+
+    pp.configure({
+      baseUrl: "https://api.cheaperinference.com/v1",
+      model: "qwen3-coder-next",
+    });
+    assert.equal(pp.status().configured, true);
+    const res = await pp.preprocess({ id: "ci-1", text: "Hello world." });
+    assert.equal(res.rewritten, true);
+    assert.equal(calls[0].headers.Authorization, "Bearer ci-test-key");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Python speech worker supports OpenAI-compatible Fish/ElevenLabs TTS, ID3v2 MP3, speed retry, and fallback", () => {
+  const { execFileSync } = require("node:child_process");
+  const { worker } = require("../.test-build/server/worker.js");
+  const testCode = worker.split("asyncio.run(main())")[0] + `
+frame = bytes([0xFF, 0xFB, 0x90, 0x00]) + bytes(413)
+mp3_body = frame * 12
+id3_payload = b"\\xFF\\xFB\\x90\\x00" + bytes(10)
+id3_mp3 = b"ID3\\x03\\x00\\x00\\x00\\x00\\x00\\x0E" + id3_payload + mp3_body
+assert mp3_duration_seconds(id3_mp3) > 0.25
+assert abs(mp3_duration_seconds(id3_mp3) - mp3_duration_seconds(mp3_body)) < 0.001
+
+calls = []
+responses = []
+messages = []
+
+class FakeResp:
+    def __init__(self, status, raw):
+        self.status = status
+        self._raw = raw
+    async def __aenter__(self):
+        return self
+    async def __aexit__(self, *args):
+        return False
+    async def read(self):
+        return self._raw
+
+class FakeSession:
+    closed = False
+    def post(self, url, **kwargs):
+        calls.append((url, kwargs))
+        status, raw = responses.pop(0)
+        return FakeResp(status, raw)
+
+openai_tts_session = FakeSession()
+send_response = lambda payload: messages.append(payload)
+
+runtime_config["openaiTtsBaseUrl"] = ""
+runtime_config["openaiTtsApiKey"] = ""
+messages.clear()
+asyncio.run(handle_request({"reqId": 1, "input": {"voice": "fish", "shortClips": False, "text": "Hello.", "speed": 1, "strict": True}}))
+assert "not configured" in messages[-1]["error"].lower(), messages[-1]
+
+async def fake_edge(req):
+    return [{"base64": base64.b64encode(mp3_body).decode(), "seconds": 0.31, "mimeType": "audio/mpeg"}]
+render_edge = fake_edge
+
+messages.clear()
+asyncio.run(handle_request({"reqId": 2, "input": {"voice": "fish", "shortClips": False, "text": "Hello.", "speed": 1, "strict": False}}))
+assert messages[-1]["parts"][0]["fallback"] is True
+assert "configure an openai-compatible tts" in messages[-1]["parts"][0]["fallbackReason"].lower()
+
+runtime_config.update({
+    "openaiTtsBaseUrl": "https://api.cheaperinference.com/v1",
+    "openaiTtsApiKey": "ci-worker-test-key",
+    "openaiTtsFishModel": "s3-pro",
+    "openaiTtsFishVoice": "",
+    "openaiTtsElevenModel": "eleven-v4-turbo",
+    "openaiTtsElevenVoice": "EXAVITQu4vr4xnSDxMaL",
+})
+responses.append((200, id3_mp3))
+messages.clear()
+calls.clear()
+asyncio.run(handle_request({"reqId": 3, "input": {"voice": "fish", "shortClips": False, "text": "Hi Fish.", "speed": 1, "strict": True}}))
+assert len(calls) == 1
+assert calls[0][0] == "https://api.cheaperinference.com/v1/audio/speech"
+assert calls[0][1]["allow_redirects"] is False
+assert calls[0][1]["headers"]["Authorization"] == "Bearer ci-worker-test-key"
+assert calls[0][1]["json"] == {"model": "s3-pro", "input": "Hi Fish.", "response_format": "mp3"}
+assert messages[-1]["parts"][0]["mimeType"] == "audio/mpeg"
+assert messages[-1]["parts"][0]["provider"] == "Fish (s3-pro)"
+
+responses.append((400, json.dumps({"error": {"message": "Unsupported field: speed"}}).encode()))
+responses.append((200, mp3_body))
+messages.clear()
+calls.clear()
+asyncio.run(handle_request({"reqId": 4, "input": {"voice": "eleven", "shortClips": False, "text": "Hi Eleven.", "speed": 1.25, "strict": True}}))
+assert len(calls) == 2
+assert calls[0][1]["json"]["speed"] == 1.25
+assert calls[0][1]["json"]["voice"] == "EXAVITQu4vr4xnSDxMaL"
+assert "speed" not in calls[1][1]["json"]
+assert messages[-1]["parts"][0]["provider"] == "ElevenLabs (eleven-v4-turbo)"
+
+responses.append((429, json.dumps({"error": {"message": "Rate limit exceeded"}}).encode()))
+messages.clear()
+asyncio.run(handle_request({"reqId": 5, "input": {"voice": "eleven", "shortClips": False, "text": "Hi.", "speed": 1, "strict": False}}))
+assert messages[-1]["parts"][0]["fallback"] is True
+assert "quota" in messages[-1]["parts"][0]["fallbackReason"].lower()
+
+class TimeoutSession:
+    closed = False
+    def post(self, url, **kwargs):
+        raise TimeoutError()
+openai_tts_session = TimeoutSession()
+messages.clear()
+asyncio.run(handle_request({"reqId": 6, "input": {"voice": "fish", "shortClips": False, "text": "Slow.", "speed": 1, "strict": True}}))
+assert messages[-1]["error"] == "Request timed out.", messages[-1]
+`;
+  execFileSync(
+    process.platform === "win32" ? "python.exe" : "python3",
+    ["-I", "-u", "-X", "utf8", "-", "."],
+    { input: testCode, encoding: "utf8" },
+  );
+});
+
+test("Player treats fish and eleven as metered voices (no prewarm, no speechStream, batched 1-ahead prefetch)", async () => {
+  const { host, saved } = fakeHost();
+  saved.set("metered-fish", { voice: "fish", speed: 1, fraction: 0 });
+  saved.set("metered-eleven", { voice: "eleven", speed: 1, fraction: 0 });
+  const requested = [];
+  let subscribed = 0;
+  const origRpc = host.rpc;
+  host.subscribe = () => {
+    subscribed++;
+    throw new Error("OpenAI-compatible voices must not open speechStream");
+  };
+  host.rpc = (c, i) => {
+    if (c === progressRpc) return origRpc(c, i);
+    requested.push(i);
+    return Promise.resolve([{
+      base64: Buffer.from(i.text).toString("base64"),
+      seconds: 4,
+      mimeType: "audio/mpeg",
+      provider: "Fish (s3-pro)",
+    }]);
+  };
+  const p = new Player(host, () => {
+    const { promise, resolve } = Promise.withResolvers();
+    return { done: promise, position: () => 0, stop() { resolve(); } };
+  });
+  const lines = Array.from({ length: 8 }, (_, i) => `Line ${i + 1} content.`).join("\n");
+
+  for (const [id, voice] of [["metered-fish", "fish"], ["metered-eleven", "eleven"]]) {
+    requested.length = 0;
+    await p.select({ id, agent: "one", text: lines });
+    await next();
+    await next();
+    assert.equal(subscribed, 0);
+    assert.equal(requested.length, 2, `${voice} fetches passage 0 and 1 merged batch ahead`);
+    assert.equal(requested[0].text, "Line 1 content.");
+    assert.match(requested[1].text, /Line 2 content\..*Line 6 content\./);
+    p.close();
+
+    // After closing, defaults.voice is set to this metered voice, so hover prewarm must skip it.
+    requested.length = 0;
+    p.prewarm({ id: `hover-${voice}`, agent: "one", text: lines });
+    await next();
+    assert.equal(requested.length, 0, `${voice} must skip hover prewarm`);
+  }
+});

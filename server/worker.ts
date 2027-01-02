@@ -1,7 +1,7 @@
 // The plugin host bundles TypeScript, not Python files. Only this fixed program goes on
 // the command line; text is always passed as JSON on stdin, never as executable input.
 export const worker = String.raw`
-import asyncio, base64, inspect, io, json, os, re, sys, threading, time, wave
+import asyncio, base64, inspect, io, json, os, re, sys, threading, time, urllib.parse, wave
 from pathlib import Path
 
 try:
@@ -34,12 +34,30 @@ write_lock = threading.Lock()
 edge_connector = None
 google_session = None
 gemini_sem = None
+openai_tts_session = None
+openai_tts_sem = None
 
 runtime_config = {
     "googleCloudApiKey": "",
     "geminiApiKey": "",
     "geminiModel": "gemini-3.8-flash-tts",
+    "openaiTtsBaseUrl": "",
+    "openaiTtsApiKey": "",
+    "openaiTtsFishModel": "s3-pro",
+    "openaiTtsFishVoice": "",
+    "openaiTtsElevenModel": "eleven-v4-turbo",
+    "openaiTtsElevenVoice": "EXAVITQu4vr4xnSDxMaL",
+    "openaiTtsCustomModel": "",
+    "openaiTtsCustomVoice": "",
 }
+
+OPENAI_TTS_VOICES = {"fish", "eleven", "openai"}
+OPENAI_TTS_EDGE_FALLBACK = {
+    "fish": "ava",
+    "eleven": "ava",
+    "openai": "ava",
+}
+OPENAI_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "[::1]", "::1"}
 
 GOOGLE_VOICES = {
     "aoede": "Aoede",
@@ -208,6 +226,16 @@ def mp3_duration_seconds(buf: bytes) -> float:
     total = 0.0
     i = 0
     n = len(buf)
+    if n >= 10 and buf[:3] == b"ID3":
+        flags = buf[5]
+        tag_size = (
+            ((buf[6] & 0x7F) << 21)
+            | ((buf[7] & 0x7F) << 14)
+            | ((buf[8] & 0x7F) << 7)
+            | (buf[9] & 0x7F)
+        )
+        footer = 10 if (flags & 0x10) else 0
+        i = min(n, 10 + tag_size + footer)
     while i + 4 <= n:
         if buf[i] == 0xFF and (buf[i + 1] & 0xE0) == 0xE0:
             ver = (buf[i + 1] >> 3) & 0x03
@@ -398,6 +426,150 @@ def get_gemini_sem():
     if gemini_sem is None:
         gemini_sem = asyncio.Semaphore(3)
     return gemini_sem
+
+def get_openai_tts_sem():
+    global openai_tts_sem
+    if openai_tts_sem is None:
+        openai_tts_sem = asyncio.Semaphore(3)
+    return openai_tts_sem
+
+async def get_openai_tts_session():
+    global openai_tts_session
+    if openai_tts_session is None or openai_tts_session.closed:
+        if aiohttp is None:
+            raise RuntimeError("aiohttp is required for OpenAI-compatible TTS voices.")
+        conn = aiohttp.TCPConnector(limit=12, keepalive_timeout=180, ttl_dns_cache=300)
+        openai_tts_session = aiohttp.ClientSession(connector=conn)
+    return openai_tts_session
+
+def resolve_openai_tts_endpoint(raw_url: str) -> tuple[str, str, bool]:
+    trimmed = (raw_url or "").strip()
+    if not trimmed:
+        raise RuntimeError("OpenAI-compatible TTS base URL is not configured. Configure it in Settings → Plugins → Read Aloud.")
+    parsed = urllib.parse.urlsplit(trimmed)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("https", "http"):
+        raise RuntimeError("OpenAI-compatible TTS base URL must use https:// (or http:// for loopback addresses).")
+    if parsed.username or parsed.password:
+        raise RuntimeError("OpenAI-compatible TTS base URL must not contain embedded credentials.")
+    hostname = (parsed.hostname or "").lower()
+    if not hostname:
+        raise RuntimeError("Invalid OpenAI-compatible TTS base URL.")
+    is_loopback = hostname in OPENAI_LOOPBACK_HOSTS
+    if scheme == "http" and not is_loopback:
+        raise RuntimeError("Remote TTS endpoints must use https://. Plain http:// is allowed only for localhost/127.0.0.1/[::1].")
+    clean_path = parsed.path.rstrip("/")
+    final_path = clean_path if clean_path.endswith("/audio/speech") else f"{clean_path}/audio/speech"
+    endpoint = urllib.parse.urlunsplit((scheme, parsed.netloc, final_path, parsed.query, ""))
+    return endpoint, hostname, is_loopback
+
+def resolve_openai_tts_target(voice: str) -> tuple[str, str, str]:
+    if voice == "fish":
+        return (
+            runtime_config["openaiTtsFishModel"] or "s3-pro",
+            runtime_config["openaiTtsFishVoice"],
+            "Fish",
+        )
+    if voice == "eleven":
+        return (
+            runtime_config["openaiTtsElevenModel"] or "eleven-v4-turbo",
+            runtime_config["openaiTtsElevenVoice"] or "EXAVITQu4vr4xnSDxMaL",
+            "ElevenLabs",
+        )
+    model = runtime_config["openaiTtsCustomModel"].strip()
+    if not model:
+        raise RuntimeError("Custom OpenAI-compatible TTS model is not configured. Set it in Settings → Plugins → Read Aloud.")
+    return (model, runtime_config["openaiTtsCustomVoice"], "OpenAI TTS")
+
+async def _openai_tts_one_clip(text: str, voice_id: str, speed: float) -> dict:
+    endpoint, hostname, is_loopback = resolve_openai_tts_endpoint(runtime_config["openaiTtsBaseUrl"])
+    model, voice_param, tag = resolve_openai_tts_target(voice_id)
+    api_key = runtime_config["openaiTtsApiKey"].strip()
+    if not api_key and not is_loopback:
+        raise RuntimeError(f"OpenAI-compatible TTS API key is required for {hostname}.")
+    session = await get_openai_tts_session()
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "paseo-read-aloud/1.1",
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    async def post_speech(include_speed: bool):
+        payload: dict = {
+            "model": model,
+            "input": text,
+            "response_format": "mp3",
+        }
+        if voice_param.strip():
+            payload["voice"] = voice_param.strip()
+        if include_speed:
+            payload["speed"] = max(0.25, min(4.0, float(speed)))
+        async with session.post(
+            endpoint,
+            json=payload,
+            headers=headers,
+            allow_redirects=False,
+            timeout=aiohttp.ClientTimeout(total=22),
+        ) as resp:
+            raw = await resp.read()
+            return resp.status, raw
+
+    send_speed = abs(float(speed) - 1.0) > 1e-6
+    async with get_openai_tts_sem():
+        status, raw = await post_speech(send_speed)
+        if status == 400 and send_speed:
+            detail_probe = raw[:400].decode("utf-8", errors="replace")
+            if re.search(r"speed|unknown|unrecognized|extra_forbidden|invalid", detail_probe, re.I):
+                status, raw = await post_speech(False)
+
+    if status != 200:
+        detail = raw[:240].decode("utf-8", errors="replace").strip()
+        try:
+            err_obj = json.loads(raw.decode("utf-8", errors="replace"))
+            err_val = err_obj.get("error")
+            if isinstance(err_val, dict) and err_val.get("message"):
+                detail = str(err_val["message"])[:240]
+            elif isinstance(err_val, str) and err_val:
+                detail = err_val[:240]
+        except Exception:
+            pass
+        err = RuntimeError(f"{tag} TTS HTTP {status} ({model}): {detail}" if detail else f"{tag} TTS HTTP {status} ({model})")
+        err.http_status = status  # type: ignore[attr-defined]
+        raise err
+
+    if not raw:
+        raise ValueError("empty_openai_tts_audio")
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WAVE":
+        wav_bytes, dur = wav_from_pcm_or_wav(raw, "audio/wav")
+        if dur <= 0.05:
+            raise ValueError("invalid_openai_tts_wav")
+        audio_bytes, mime_type = wav_bytes, "audio/wav"
+    else:
+        dur = mp3_duration_seconds(raw)
+        if dur <= 0.05:
+            raise ValueError("invalid_openai_tts_mp3")
+        audio_bytes, mime_type = raw, "audio/mpeg"
+    return {
+        "base64": base64.b64encode(audio_bytes).decode("ascii"),
+        "seconds": round(dur, 4),
+        "mimeType": mime_type,
+        "provider": f"{tag} ({model})",
+        "model": model,
+    }
+
+async def render_openai_tts(req: dict) -> list[dict]:
+    raw_text = req["text"].strip()
+    doc_lang = req.get("docLang")
+    lang = doc_lang or classify_language(raw_text)
+    text = prepare_speech_text(raw_text, lang)
+    voice_id = req["voice"]
+    speed = float(req.get("speed", 1.0))
+    if req.get("shortClips"):
+        phrases = split_mobile_phrases(text)
+        if len(phrases) > 1:
+            return list(await asyncio.gather(*(_openai_tts_one_clip(p, voice_id, speed) for p in phrases)))
+    return [await _openai_tts_one_clip(text, voice_id, speed)]
 
 async def gemini_audio_frames(resp):
     # Audio events can exceed aiohttp's line limit and span multiple TCP reads.
@@ -896,6 +1068,14 @@ async def handle_request(envelope: dict):
         runtime_config["googleCloudApiKey"] = str(cfg.get("googleCloudApiKey") or "").strip()
         runtime_config["geminiApiKey"] = str(cfg.get("geminiApiKey") or "").strip()
         runtime_config["geminiModel"] = str(cfg.get("geminiModel") or "gemini-3.8-flash-tts").strip() or "gemini-3.8-flash-tts"
+        runtime_config["openaiTtsBaseUrl"] = str(cfg.get("openaiTtsBaseUrl") or "").strip()
+        runtime_config["openaiTtsApiKey"] = str(cfg.get("openaiTtsApiKey") or "").strip()
+        runtime_config["openaiTtsFishModel"] = str(cfg.get("openaiTtsFishModel") or "s3-pro").strip() or "s3-pro"
+        runtime_config["openaiTtsFishVoice"] = str(cfg.get("openaiTtsFishVoice") or "").strip()
+        runtime_config["openaiTtsElevenModel"] = str(cfg.get("openaiTtsElevenModel") or "eleven-v4-turbo").strip() or "eleven-v4-turbo"
+        runtime_config["openaiTtsElevenVoice"] = str(cfg.get("openaiTtsElevenVoice") or "EXAVITQu4vr4xnSDxMaL").strip() or "EXAVITQu4vr4xnSDxMaL"
+        runtime_config["openaiTtsCustomModel"] = str(cfg.get("openaiTtsCustomModel") or "").strip()
+        runtime_config["openaiTtsCustomVoice"] = str(cfg.get("openaiTtsCustomVoice") or "").strip()
         return
     if envelope.get("warmup"):
         await warmup_edge()
@@ -970,6 +1150,30 @@ async def handle_request(envelope: dict):
                 for c in parts:
                     c["fallback"] = True
                     c["fallbackReason"] = reason
+        elif voice in OPENAI_TTS_VOICES:
+            doc_lang = req.get("docLang") or ("zh" if classify_language(req.get("text", "")) == "zh" else "en")
+            try:
+                parts = await asyncio.wait_for(render_openai_tts(req), timeout=26.0)
+            except Exception as exc:
+                if strict:
+                    raise
+                err_msg = str(exc)
+                status = getattr(exc, "http_status", None)
+                if "not configured" in err_msg.lower() or "api key is required" in err_msg.lower():
+                    reason = "Configure an OpenAI-compatible TTS endpoint and key in Settings → Plugins → Read Aloud (using Edge fallback)."
+                elif status in (402, 429) or re.search(r"quota|billing|insufficient|credit|balance", err_msg, re.I):
+                    reason = "OpenAI-compatible TTS quota or billing limit reached — using Edge fallback."
+                else:
+                    reason = "OpenAI-compatible TTS unavailable — using Edge fallback."
+                edge_req = {**req, "voice": OPENAI_TTS_EDGE_FALLBACK.get(voice, "ava"), "docLang": doc_lang}
+                try:
+                    parts = await asyncio.wait_for(render_edge(edge_req), timeout=14.0)
+                except Exception:
+                    parts = await asyncio.to_thread(render_local_sync, req, True)
+                    reason = "Network unavailable — switched to Kokoro Offline voice."
+                for c in parts:
+                    c["fallback"] = True
+                    c["fallbackReason"] = reason
         elif voice in EDGE_VOICES:
             try:
                 parts = await asyncio.wait_for(render_edge(req), timeout=14.0)
@@ -983,7 +1187,8 @@ async def handle_request(envelope: dict):
     except FileNotFoundError:
         send_response({"reqId": req_id, "error": "Local voice model files are missing. Check your models directory."})
     except Exception as exc:
-        msg = str(exc) if strict else "Couldn't synthesize this passage. Retry or skip ahead."
+        detail = str(exc).strip() or ("Request timed out." if isinstance(exc, TimeoutError) else type(exc).__name__)
+        msg = detail if strict else "Couldn't synthesize this passage. Retry or skip ahead."
         send_response({"reqId": req_id, "error": msg, "kind": type(exc).__name__})
 
 async def main():
@@ -1028,6 +1233,8 @@ async def main():
         await edge_connector.close()
     if google_session is not None and not google_session.closed:
         await google_session.close()
+    if openai_tts_session is not None and not openai_tts_session.closed:
+        await openai_tts_session.close()
 
 asyncio.run(main())
 `;

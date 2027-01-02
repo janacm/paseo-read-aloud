@@ -4,9 +4,12 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { Preprocessor } from "./server/preprocess";
-import { Speech } from "./server/speech";
+import { Speech, validateOpenAiSpeechUrl } from "./server/speech";
 import {
   bookmark,
+  DEFAULT_ELEVENLABS_TTS_MODEL,
+  DEFAULT_ELEVENLABS_VOICE_ID,
+  DEFAULT_FISH_TTS_MODEL,
   initialBookmark,
   normalizeSpeed,
   normalizeVoice,
@@ -53,6 +56,14 @@ type VoiceSettingsValues = {
   googleCloudApiKey?: string;
   geminiApiKey?: string;
   geminiModel?: string;
+  openaiTtsBaseUrl?: string;
+  openaiTtsApiKey?: string;
+  openaiTtsFishModel?: string;
+  openaiTtsFishVoice?: string;
+  openaiTtsElevenModel?: string;
+  openaiTtsElevenVoice?: string;
+  openaiTtsCustomModel?: string;
+  openaiTtsCustomVoice?: string;
   preprocessMode?: PreprocessMode;
   preprocessProvider?: PreprocessProvider;
   preprocessBaseUrl?: string;
@@ -131,6 +142,23 @@ async function listAvailablePaseoProviders(
   return { providers };
 }
 
+function resolveOpenAiTtsApiKey(
+  explicitKey: string,
+  baseUrl: string,
+  env: NodeJS.ProcessEnv,
+): string {
+  const direct = explicitKey.trim();
+  if (direct) return direct;
+  try {
+    const { hostname } = validateOpenAiSpeechUrl(baseUrl);
+    if (hostname === "api.cheaperinference.com") return env.CHEAPER_INFERENCE_API_KEY?.trim() || "";
+    if (hostname === "api.openai.com") return env.OPENAI_API_KEY?.trim() || "";
+  } catch {
+    return "";
+  }
+  return "";
+}
+
 export default function contribute(server: PluginServerContext) {
   const home = process.env.PASEO_HOME || join(homedir(), ".paseo");
   const dir = join(home, "read-aloud");
@@ -142,11 +170,25 @@ export default function contribute(server: PluginServerContext) {
 
   const applyEnvAndSettings = (values?: VoiceSettingsValues) => {
     const geminiApiKey = values?.geminiApiKey?.trim() || process.env.GEMINI_API_KEY?.trim() || "";
+    const openaiTtsBaseUrl = values?.openaiTtsBaseUrl?.trim() || "";
+    const openaiTtsApiKey = resolveOpenAiTtsApiKey(
+      values?.openaiTtsApiKey ?? "",
+      openaiTtsBaseUrl,
+      process.env,
+    );
     speech.configure({
       googleCloudApiKey:
         values?.googleCloudApiKey?.trim() || process.env.GOOGLE_CLOUD_TTS_API_KEY?.trim() || "",
       geminiApiKey,
       geminiModel: values?.geminiModel?.trim() || "gemini-3.8-flash-tts",
+      openaiTtsBaseUrl,
+      openaiTtsApiKey,
+      openaiTtsFishModel: values?.openaiTtsFishModel?.trim() || DEFAULT_FISH_TTS_MODEL,
+      openaiTtsFishVoice: values?.openaiTtsFishVoice?.trim() || "",
+      openaiTtsElevenModel: values?.openaiTtsElevenModel?.trim() || DEFAULT_ELEVENLABS_TTS_MODEL,
+      openaiTtsElevenVoice: values?.openaiTtsElevenVoice?.trim() || DEFAULT_ELEVENLABS_VOICE_ID,
+      openaiTtsCustomModel: values?.openaiTtsCustomModel?.trim() || "",
+      openaiTtsCustomVoice: values?.openaiTtsCustomVoice?.trim() || "",
     });
     preprocessor.configure({
       mode: values?.preprocessMode ?? "off",

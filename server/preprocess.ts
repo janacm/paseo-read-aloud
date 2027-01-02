@@ -122,6 +122,7 @@ function resolveOpenAiApiKey(
   const direct = config.apiKey.trim();
   if (direct) return direct;
   if (hostname === "integrate.api.nvidia.com") return env.NVIDIA_API_KEY?.trim() || "";
+  if (hostname === "api.cheaperinference.com") return env.CHEAPER_INFERENCE_API_KEY?.trim() || "";
   if (hostname === "api.openai.com") return env.OPENAI_API_KEY?.trim() || "";
   return "";
 }

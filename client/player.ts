@@ -1,6 +1,8 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import {
   initialBookmark,
+  isGoogleVoice,
+  isMeteredVoice,
   needsPreprocess,
   preprocessRpc,
   progressRpc,
@@ -46,8 +48,6 @@ export type ClipOutput = (clip: AudioParts[number], offset: number, speed: numbe
 export const isRunning = (r: Reading) => r.phase === "playing" || r.phase === "loading";
 const clamp = (x: number) => Math.max(0, Math.min(1, x));
 const streamIdleMs = 18_000;
-const isGoogleVoiceId = (voice: string) =>
-  voice === "aoede" || voice === "sulafat" || voice === "leda" || voice === "umbriel";
 type DocLang = "zh" | "en";
 
 export function detectArticleLang(article: Article): DocLang {
@@ -255,7 +255,7 @@ export class Player {
   }
 
   private canStream(voice: Bookmark["voice"]) {
-    return isGoogleVoiceId(voice) && typeof this.client.subscribe === "function";
+    return isGoogleVoice(voice) && typeof this.client.subscribe === "function";
   }
 
   private audioKey(text: string, voice: Bookmark["voice"], speed: Bookmark["speed"], docLang: DocLang) {
@@ -343,9 +343,9 @@ export class Player {
     });
   }
 
-  /** Silently warm up passages 0 & 1 on hover/press-in for free Edge/Local voices (skip metered Google voices). */
+  /** Silently warm up passages 0 & 1 on hover/press-in for free Edge/Local voices (skip metered voices). */
   prewarm = (reply: Reply) => {
-    if (isGoogleVoiceId(this.defaults.voice)) return;
+    if (isMeteredVoice(this.defaults.voice)) return;
     if (this.shouldAutoPreprocess(reply.text)) return;
     if (this.current?.id === reply.id || this.prewarmed.has(reply.id)) return;
     const article = prepare(reply.text);
@@ -564,7 +564,7 @@ export class Player {
     const { article } = r;
     const docLang = detectArticleLang(article);
     const first = locate(article, r.fraction);
-    const isGoogleVoice = isGoogleVoiceId(r.voice);
+    const metered = isMeteredVoice(r.voice);
     const streaming = this.canStream(r.voice);
     // Reuse a buffered group on drag. For a cold seek, begin at the requested
     // paragraph rather than synthesizing the earlier paragraphs in its group.
@@ -572,7 +572,7 @@ export class Player {
     const keyOf = (batch: SpeechBatch) => this.audioKey(batch.text, r.voice, r.speed, docLang);
     const reusable = previous?.[0] && previous[0].start <= article.passages[first].start &&
       this.cache.has(keyOf(previous[0]));
-    const batches = reusable ? previous : buildSpeechBatches(article, first, isGoogleVoice, streaming);
+    const batches = reusable ? previous : buildSpeechBatches(article, first, metered, streaming);
     if (streaming && !reusable) this.activeBatches = batches;
     let lockedModel: string | undefined;
     const load = (index: number) => this.fetchAudio(batches[index].text, r.voice, r.speed, docLang, lockedModel);
@@ -583,7 +583,7 @@ export class Player {
     for (let bi = 0; bi < batches.length; bi++) {
       const batch = batches[bi];
       const buffer = next;
-      if (!isGoogleVoice) {
+      if (!metered) {
         for (let j = bi + 1; j < Math.min(bi + 6, batches.length); j++) load(j);
       }
       const head = await this.waitForClip(buffer, 0, revision);

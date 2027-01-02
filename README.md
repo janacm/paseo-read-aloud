@@ -29,6 +29,7 @@ On iOS and Android, or if the original reply isn't loaded, tap the subtitle to o
 
 - **Zero-config free online voices** (`Ava`, `Emma`, `Andrew`, `Brian` via Microsoft Edge Neural) with native English & Chinese routing.
 - **Optional Google HD voices** (`Aoede`, `Sulafat`, `Leda`, `Umbriel`) via your own Gemini API key or Google Cloud Text-to-Speech / Vertex AI key in **Settings → Plugins → Read Aloud** — complete with built-in audition buttons, 429 cooldown memory, same-reply model/language locking, and multi-passage batching.
+- **Optional OpenAI-compatible TTS voices** (`Fish · OpenAI TTS`, `ElevenLabs · OpenAI TTS`, `Custom · OpenAI TTS`) via Cheaper Inference (`https://api.cheaperinference.com/v1`), OpenAI, or any OpenAI-compatible `/v1/audio/speech` endpoint — unlocks Fish Audio (`s3-pro`, `s3-pro-free`, `s2.1-pro`, `s2-pro`, `drama-3`), ElevenLabs (`eleven-v4-turbo`, `eleven-v4`, `eleven-v3`, `eleven-flash-v2.5`, and more), and custom models like `inworld-tts-2-flash` or `tts-1`.
 - **Optional 100% private offline mode** (`Kokoro · Offline`) using local `sherpa-onnx` ONNX models on CPU.
 - **Optional LLM speech pre-processing** (`Off` / `Smart` / `Always`): rewrites code blocks, tables, math, URLs, and long paths into natural spoken scripts before synthesis using an **OpenAI-compatible endpoint** (NVIDIA NIM, OpenRouter, Ollama, OpenAI), **Gemini API**, or a **Paseo Provider** (no extra API key). Keeps section headings intact for **Chapters**, caches rewrites locally, and includes a one-tap **Spoken / Original** toggle inside the player.
 - **Audiobook UX**: interactive seek bar with live heading + text preview on drag, `±15s` listening-time skip, live `0.8×–3×` speed on desktop/web with zero re-synthesis, automatic **Chapters** TOC from Markdown headings, per-reply resume bookmarks, and cross-chat **Sidebar footer** + **Composer pill** + **Go to chat** navigation.
@@ -63,12 +64,20 @@ paseo plugin add steven203011/read-aloud
 2. Paste a **Gemini API key** (from [Google AI Studio](https://aistudio.google.com/apikey)) and/or a **Google Cloud Text-to-Speech / Vertex AI API key**.
 3. Click **Save**, then click **Test Aoede** to audition and set it as your default voice.
 
+## Optional: Enable OpenAI-Compatible TTS (Cheaper Inference · ElevenLabs · Fish)
+
+1. Open **Settings → Plugins → Read Aloud** and scroll to **OpenAI-Compatible TTS (Cheaper Inference · ElevenLabs · Fish)**.
+2. Pick **Cheaper Inference** (`https://api.cheaperinference.com/v1`), **OpenAI** (`https://api.openai.com/v1`), or a custom endpoint URL (remote hosts must use `https://`; plain `http://` is allowed only for loopback).
+3. Enter your **API key** — or leave blank when `CHEAPER_INFERENCE_API_KEY` (for `api.cheaperinference.com`) or `OPENAI_API_KEY` (for `api.openai.com`) is set in the daemon environment, or for loopback servers.
+4. Choose your **Fish Audio** model (`s3-pro` default, `s3-pro-free` for free-tier testing, `drama-3`, etc.), **ElevenLabs** model (`eleven-v4-turbo` default) and voice preset/ID, or a **Custom TTS model** (e.g. `inworld-tts-2-flash`, `tts-1`).
+5. Click **Save**, then click **Test Fish**, **Test ElevenLabs**, or **Test Custom** to audition and set it as default. Hover prewarm is disabled for metered voices to avoid unnecessary API usage.
+
 ## Optional: Enable LLM Speech Pre-processing
 
 1. Open **Settings → Plugins → Read Aloud** and scroll to **Speech Pre-processing (LLM)**.
 2. Set **Pre-process mode** to **Smart** (rewrites replies with code blocks, tables, math, long URLs, or file paths) or **Always**.
 3. Pick a provider:
-   - **OpenAI-compatible endpoint**: set **Base URL** (e.g. `https://integrate.api.nvidia.com/v1` or `http://127.0.0.1:11434/v1`), **Model** (e.g. `nvidia/nemotron-3.5-super-vl-120b-a12b`), and optional **API key** (`NVIDIA_API_KEY` and `OPENAI_API_KEY` are used as environment fallbacks only for their matching official hosts; loopback endpoints need no key).
+   - **OpenAI-compatible endpoint**: set **Base URL** (e.g. `https://integrate.api.nvidia.com/v1`, `https://api.cheaperinference.com/v1`, or `http://127.0.0.1:11434/v1`), **Model** (e.g. `nvidia/nemotron-3.5-super-vl-120b-a12b`), and optional **API key** (`NVIDIA_API_KEY`, `CHEAPER_INFERENCE_API_KEY`, and `OPENAI_API_KEY` are used as environment fallbacks only for their matching official hosts; loopback endpoints need no key).
    - **Gemini API**: reuses your saved Gemini API key (or `GEMINI_API_KEY` / `GOOGLE_API_KEY`), with an optional separate key override, using `gemini-2.5-flash-lite` by default.
    - **Paseo Provider**: pick any available Paseo provider and model to run a temporary background helper agent with no separate API key.
 4. Click **Save**, then **Test rewrite** to verify. Inside any reply's player, tap **Spoken** / **Original** to switch modes.

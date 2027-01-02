@@ -385,7 +385,7 @@ export default function contribute(client: PluginClientContext) {
       title: "Configure Read Aloud Voices & Pre-processing",
       icon: "Settings",
       context: "global",
-      keywords: ["read aloud", "tts", "voice", "google", "umbriel", "gacrux", "chirp", "gemini", "api key", "settings", "preprocess", "rewrite", "nemotron", "llm"],
+      keywords: ["read aloud", "tts", "voice", "google", "umbriel", "gacrux", "chirp", "gemini", "cheaper inference", "elevenlabs", "fish", "openai", "api key", "settings", "preprocess", "rewrite", "nemotron", "llm"],
       onSelect({ openSettings }) {
         openSettings("voices");
       },

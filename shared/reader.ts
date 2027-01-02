@@ -6,6 +6,9 @@ export const voices = {
   sulafat: "Sulafat · Google HD",
   leda: "Leda · Google HD",
   umbriel: "Umbriel · Google HD",
+  fish: "Fish · OpenAI TTS",
+  eleven: "ElevenLabs · OpenAI TTS",
+  openai: "Custom · OpenAI TTS",
   ava: "Ava · Edge",
   emma: "Emma · Edge",
   andrew: "Andrew · Edge",
@@ -18,12 +21,22 @@ export const voiceOrder: readonly VoiceId[] = [
   "sulafat",
   "leda",
   "umbriel",
+  "fish",
+  "eleven",
+  "openai",
   "ava",
   "emma",
   "andrew",
   "brian",
   "local",
 ];
+
+export const isGoogleVoice = (voice: string): boolean =>
+  voice === "aoede" || voice === "sulafat" || voice === "leda" || voice === "umbriel";
+export const isOpenAiTtsVoice = (voice: string): boolean =>
+  voice === "fish" || voice === "eleven" || voice === "openai";
+export const isMeteredVoice = (voice: string): boolean =>
+  isGoogleVoice(voice) || isOpenAiTtsVoice(voice);
 
 const legacyVoiceMap: Record<string, VoiceId> = {
   fast: "ava",
@@ -50,6 +63,38 @@ export const geminiTtsModels = [
   "gemini-2.5-flash-preview-tts",
 ] as const;
 export type GeminiTtsModel = (typeof geminiTtsModels)[number];
+
+export const DEFAULT_FISH_TTS_MODEL = "s3-pro";
+export const DEFAULT_ELEVENLABS_TTS_MODEL = "eleven-v4-turbo";
+export const DEFAULT_ELEVENLABS_VOICE_ID = "EXAVITQu4vr4xnSDxMaL";
+
+export const fishTtsModels = [
+  "s3-pro",
+  "s3-pro-free",
+  "s2.1-pro",
+  "s2-pro",
+  "drama-3",
+] as const;
+export type FishTtsModel = (typeof fishTtsModels)[number];
+
+export const elevenLabsTtsModels = [
+  "eleven-v4-turbo",
+  "eleven-v4",
+  "eleven-v3",
+  "eleven-v3-conversational",
+  "eleven-flash-v2.5",
+  "eleven-flash-v2",
+  "eleven-multilingual-v2",
+] as const;
+export type ElevenLabsTtsModel = (typeof elevenLabsTtsModels)[number];
+
+export const elevenLabsVoicePresets = [
+  { label: "Sarah (default · female)", value: "EXAVITQu4vr4xnSDxMaL" },
+  { label: "Brian (male)", value: "nPczCjzI2devNBz1zQrb" },
+  { label: "Rachel (female)", value: "21m00Tcm4TlvDq8ikWAM" },
+  { label: "Adam (male)", value: "pNInz6obpgDQGcFmaJgB" },
+  { label: "Aria (female)", value: "9BWtsMINqrJLrRacOk9x" },
+] as const;
 
 export const preprocessModes = ["off", "smart", "always"] as const;
 export type PreprocessMode = (typeof preprocessModes)[number];
@@ -97,6 +142,14 @@ export const voiceSettings = defineSettings({
     googleCloudApiKey: z.string().trim().default(""),
     geminiApiKey: z.string().trim().default(""),
     geminiModel: z.enum(geminiTtsModels).default("gemini-3.8-flash-tts"),
+    openaiTtsBaseUrl: z.string().trim().default(""),
+    openaiTtsApiKey: z.string().trim().default(""),
+    openaiTtsFishModel: z.string().trim().default(DEFAULT_FISH_TTS_MODEL),
+    openaiTtsFishVoice: z.string().trim().default(""),
+    openaiTtsElevenModel: z.string().trim().default(DEFAULT_ELEVENLABS_TTS_MODEL),
+    openaiTtsElevenVoice: z.string().trim().default(DEFAULT_ELEVENLABS_VOICE_ID),
+    openaiTtsCustomModel: z.string().trim().default(""),
+    openaiTtsCustomVoice: z.string().trim().default(""),
     preprocessMode: z.enum(preprocessModes).default("off"),
     preprocessProvider: z.enum(preprocessProviders).default("openai"),
     preprocessBaseUrl: z.string().trim().default(""),
@@ -135,7 +188,20 @@ export function normalizeSpeed(speed: unknown): Speed {
 }
 
 const preferences = z.object({
-  voice: z.enum(["aoede", "sulafat", "leda", "umbriel", "ava", "emma", "andrew", "brian", "local"]),
+  voice: z.enum([
+    "aoede",
+    "sulafat",
+    "leda",
+    "umbriel",
+    "fish",
+    "eleven",
+    "openai",
+    "ava",
+    "emma",
+    "andrew",
+    "brian",
+    "local",
+  ]),
   speed: z.literal(speeds),
 });
 
