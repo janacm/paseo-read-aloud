@@ -55,6 +55,33 @@ export function speechUnits(text: string) {
   return units.replace(/\s/g, "").length;
 }
 
+// Estimate spoken duration in seconds at 1x speed. CJK stays at ~0.22s/char;
+// English uses word/number/acronym length plus punctuation pauses (~140-165 wpm)
+// rather than the 3-letter CJK proxy, which inflates English totals by ~30-50%.
+export function estimateDuration(text: string): number {
+  let seconds = 0;
+  const tokens =
+    text.match(/[\u3400-\u9fff]|[A-Za-z]+(?:['’][A-Za-z]+)?|\d+(?:[.,]\d+)*|[.!?。！？;；]|[,，、:：—–]/gu) ??
+    [];
+  for (const tok of tokens) {
+    if (/^[\u3400-\u9fff]$/.test(tok)) {
+      seconds += 0.22;
+    } else if (/^[A-Z]{2,}$/.test(tok)) {
+      seconds += tok.length * 0.18;
+    } else if (/^[A-Za-z]/.test(tok)) {
+      seconds += 0.16 + Math.min(tok.length, 14) * 0.036;
+    } else if (/^\d/.test(tok)) {
+      const digits = tok.replace(/\D/g, "").length;
+      seconds += 0.22 + digits * 0.12;
+    } else if (/^[.!?。！？;；]$/.test(tok)) {
+      seconds += 0.25;
+    } else {
+      seconds += 0.12;
+    }
+  }
+  return Math.max(0.5, seconds);
+}
+
 const ENGLISH_ABBREVIATIONS = new Set([
   "mr.", "mrs.", "ms.", "dr.", "prof.", "sr.", "jr.", "st.", "vs.", "etc.",
   "e.g.", "i.e.", "u.s.", "u.k.", "u.n.", "ph.d.", "no.", "fig.", "vol.",
@@ -138,7 +165,7 @@ export function prepare(markdown: string): Article {
 
     for (const chunk of chunks) {
       const start = seconds;
-      seconds += Math.max(0.5, speechUnits(chunk) * 0.22);
+      seconds += estimateDuration(chunk);
       passages.push({ text: chunk, start, end: seconds, chapter: chapters.length - 1 });
     }
   }

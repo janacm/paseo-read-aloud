@@ -255,6 +255,43 @@ def mp3_duration_seconds(buf: bytes) -> float:
         i += 1
     return total
 
+def strip_mp3_id3(buf: bytes) -> bytes:
+    """Strip leading ID3v2 tags (such as watermark PRIV frames) so decoders start on an MPEG frame."""
+    n = len(buf)
+    pos = 0
+    while pos + 10 <= n and buf[pos:pos + 3] == b"ID3":
+        flags = buf[pos + 5]
+        tag_size = (
+            ((buf[pos + 6] & 0x7F) << 21)
+            | ((buf[pos + 7] & 0x7F) << 14)
+            | ((buf[pos + 8] & 0x7F) << 7)
+            | (buf[pos + 9] & 0x7F)
+        )
+        footer = 10 if (flags & 0x10) else 0
+        next_pos = pos + 10 + tag_size + footer
+        if next_pos >= n:
+            return buf
+        pos = next_pos
+    if pos == 0:
+        return buf
+    while pos + 4 <= n:
+        if buf[pos] == 0xFF and (buf[pos + 1] & 0xE0) == 0xE0:
+            ver = (buf[pos + 1] >> 3) & 0x03
+            layer = (buf[pos + 1] >> 1) & 0x03
+            br_idx = (buf[pos + 2] >> 4) & 0x0F
+            sr_idx = (buf[pos + 2] >> 2) & 0x03
+            pad = (buf[pos + 2] >> 1) & 0x01
+            if ver in SR_MAP and layer == 1 and 0 < br_idx < 15 and sr_idx < 3:
+                sr = SR_MAP[ver][sr_idx]
+                br = (BITRATES_V1_L3[br_idx] if ver == 3 else BITRATES_V2_L3[br_idx]) * 1000
+                samples = 1152 if ver == 3 else 576
+                fsize = (samples // 8) * br // sr + pad
+                if fsize > 4 and pos + fsize <= n:
+                    candidate = buf[pos:]
+                    return candidate if mp3_duration_seconds(candidate) > 0.05 else buf
+        pos += 1
+    return buf
+
 def split_mobile_phrases(text: str) -> list[str]:
     """Split text at natural clause punctuation for glitch-free mobile pause responsiveness."""
     cjk_count = len(re.findall(r"[\u3400-\u9fff]", text))
@@ -285,6 +322,58 @@ def split_mobile_phrases(text: str) -> list[str]:
         else:
             phrases.append(buf.strip())
     return [p for p in phrases if re.search(r"[A-Za-z0-9\u3400-\u9fff]", p)] or [text]
+
+def split_openai_mobile_phrases(text: str) -> list[str]:
+    """Split OpenAI-compatible TTS mobile text on sentence boundaries to reduce clip churn."""
+    cjk_count = len(re.findall(r"[\u3400-\u9fff]", text))
+    is_cjk = cjk_count >= len(text) * 0.25
+    limit = 65 if is_cjk else 220
+    hard_limit = 85 if is_cjk else 260
+    min_buf = 20 if is_cjk else 60
+    if len(text) <= limit:
+        return [text]
+    raw_parts = re.findall(r".+?(?:[。！？!?；;]|\.(?=\s|$)|\n|$)", text, re.S)
+    sentences: list[str] = []
+    sbuf = ""
+    for piece in raw_parts:
+        if not piece:
+            continue
+        sbuf += piece
+        stripped = sbuf.strip()
+        if not ABBREV_END_RE.search(stripped):
+            if stripped:
+                sentences.append(stripped)
+            sbuf = ""
+    if sbuf.strip():
+        sentences.append(sbuf.strip())
+    packed: list[str] = []
+    buf = ""
+    for sentence in sentences:
+        sep = "" if (is_cjk or not buf) else " "
+        if buf and len(buf) + len(sep) + len(sentence) > limit and len(buf) >= min_buf:
+            packed.append(buf.strip())
+            buf = sentence
+        else:
+            buf = f"{buf}{sep}{sentence}" if buf else sentence
+    if buf.strip():
+        packed.append(buf.strip())
+    phrases: list[str] = []
+    for piece in packed:
+        if len(piece) > hard_limit:
+            phrases.extend(split_mobile_phrases(piece))
+        else:
+            phrases.append(piece)
+    merged: list[str] = []
+    for p in phrases:
+        clean = p.strip()
+        if not clean:
+            continue
+        if merged and len(clean) < 8:
+            sep = " " if re.search(r"[A-Za-z0-9]$", merged[-1]) and re.search(r"^[A-Za-z0-9]", clean) else ""
+            merged[-1] += sep + clean
+        elif re.search(r"[A-Za-z0-9\u3400-\u9fff]", clean):
+            merged.append(clean)
+    return merged or [text]
 
 def get_edge_connector():
     global edge_connector
@@ -516,48 +605,58 @@ async def _openai_tts_one_clip(text: str, voice_id: str, speed: float) -> dict:
             return resp.status, raw
 
     send_speed = abs(float(speed) - 1.0) > 1e-6
-    async with get_openai_tts_sem():
-        status, raw = await post_speech(send_speed)
-        if status == 400 and send_speed:
-            detail_probe = raw[:400].decode("utf-8", errors="replace")
-            if re.search(r"speed|unknown|unrecognized|extra_forbidden|invalid", detail_probe, re.I):
-                status, raw = await post_speech(False)
+    for attempt in range(2):
+        async with get_openai_tts_sem():
+            status, raw = await post_speech(send_speed)
+            if status == 400 and send_speed:
+                detail_probe = raw[:400].decode("utf-8", errors="replace")
+                if re.search(r"speed|unknown|unrecognized|extra_forbidden|invalid", detail_probe, re.I):
+                    send_speed = False
+                    status, raw = await post_speech(False)
 
-    if status != 200:
-        detail = raw[:240].decode("utf-8", errors="replace").strip()
-        try:
-            err_obj = json.loads(raw.decode("utf-8", errors="replace"))
-            err_val = err_obj.get("error")
-            if isinstance(err_val, dict) and err_val.get("message"):
-                detail = str(err_val["message"])[:240]
-            elif isinstance(err_val, str) and err_val:
-                detail = err_val[:240]
-        except Exception:
-            pass
-        label = tag if "TTS" in tag else f"{tag} TTS"
-        err = RuntimeError(f"{label} HTTP {status} ({model}): {detail}" if detail else f"{label} HTTP {status} ({model})")
-        err.http_status = status  # type: ignore[attr-defined]
-        raise err
+        if status != 200:
+            detail = raw[:240].decode("utf-8", errors="replace").strip()
+            try:
+                err_obj = json.loads(raw.decode("utf-8", errors="replace"))
+                err_val = err_obj.get("error")
+                if isinstance(err_val, dict) and err_val.get("message"):
+                    detail = str(err_val["message"])[:240]
+                elif isinstance(err_val, str) and err_val:
+                    detail = err_val[:240]
+            except Exception:
+                pass
+            label = tag if "TTS" in tag else f"{tag} TTS"
+            err = RuntimeError(f"{label} HTTP {status} ({model}): {detail}" if detail else f"{label} HTTP {status} ({model})")
+            err.http_status = status  # type: ignore[attr-defined]
+            raise err
 
-    if not raw:
-        raise ValueError("empty_openai_tts_audio")
-    if raw[:4] == b"RIFF" and raw[8:12] == b"WAVE":
-        wav_bytes, dur = wav_from_pcm_or_wav(raw, "audio/wav")
-        if dur <= 0.05:
-            raise ValueError("invalid_openai_tts_wav")
-        audio_bytes, mime_type = wav_bytes, "audio/wav"
-    else:
-        dur = mp3_duration_seconds(raw)
-        if dur <= 0.05:
-            raise ValueError("invalid_openai_tts_mp3")
-        audio_bytes, mime_type = raw, "audio/mpeg"
-    return {
-        "base64": base64.b64encode(audio_bytes).decode("ascii"),
-        "seconds": round(dur, 4),
-        "mimeType": mime_type,
-        "provider": f"{tag} ({model})",
-        "model": model,
-    }
+        if not raw:
+            if attempt == 0:
+                continue
+            raise ValueError("empty_openai_tts_audio")
+        if raw[:4] == b"RIFF" and raw[8:12] == b"WAVE":
+            wav_bytes, dur = wav_from_pcm_or_wav(raw, "audio/wav")
+            if dur <= 0.05 or (len(text) >= 40 and dur < 0.4):
+                if attempt == 0:
+                    continue
+                raise ValueError("invalid_openai_tts_wav")
+            audio_bytes, mime_type = wav_bytes, "audio/wav"
+        else:
+            audio_bytes = strip_mp3_id3(raw)
+            dur = mp3_duration_seconds(audio_bytes)
+            if dur <= 0.05 or (len(text) >= 40 and dur < 0.4):
+                if attempt == 0:
+                    continue
+                raise ValueError("invalid_openai_tts_mp3")
+            mime_type = "audio/mpeg"
+        return {
+            "base64": base64.b64encode(audio_bytes).decode("ascii"),
+            "seconds": round(dur, 4),
+            "mimeType": mime_type,
+            "provider": f"{tag} ({model})",
+            "model": model,
+        }
+    raise ValueError("empty_openai_tts_audio")
 
 async def render_openai_tts(req: dict) -> list[dict]:
     raw_text = req["text"].strip()
@@ -567,7 +666,7 @@ async def render_openai_tts(req: dict) -> list[dict]:
     voice_id = req["voice"]
     speed = float(req.get("speed", 1.0))
     if req.get("shortClips"):
-        phrases = split_mobile_phrases(text)
+        phrases = split_openai_mobile_phrases(text)
         if len(phrases) > 1:
             return list(await asyncio.gather(*(_openai_tts_one_clip(p, voice_id, speed) for p in phrases)))
     return [await _openai_tts_one_clip(text, voice_id, speed)]

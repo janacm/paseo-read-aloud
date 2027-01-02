@@ -49,6 +49,9 @@ export type ClipOutput = (clip: AudioParts[number], offset: number, speed: numbe
 export const isRunning = (r: Reading) => r.phase === "playing" || r.phase === "loading";
 const clamp = (x: number) => Math.max(0, Math.min(1, x));
 const streamIdleMs = 18_000;
+const nativeStallWarnAfterSeconds = 5;
+const nativeStallWarning =
+  "Device audio stalled — iOS may have interrupted playback (such as dictation or audio focus). Wait a moment or tap Stop and Play again.";
 type DocLang = "zh" | "en";
 
 export function detectArticleLang(article: Article): DocLang {
@@ -114,6 +117,7 @@ export interface SidebarPresentation {
 
 function loadingLabel(reading: Reading): string {
   if (reading.statusText?.startsWith("Rewriting")) return "Rewriting...";
+  if (reading.statusText?.startsWith("Waiting")) return "Waiting...";
   if (reading.fraction > 0) return `Buffering ${Math.round(reading.fraction * 100)}%`;
   return "Loading...";
 }
@@ -160,9 +164,11 @@ export function sidebarPresentation(reading: Reading | null): SidebarPresentatio
     reading.phase === "loading"
       ? reading.statusText?.startsWith("Rewriting")
         ? "Rewriting..."
-        : reading.fraction > 0
-          ? `Buffering · ${pct}%`
-          : "Loading audio..."
+        : reading.statusText?.startsWith("Waiting")
+          ? "Waiting for audio..."
+          : reading.fraction > 0
+            ? `Buffering · ${pct}%`
+            : "Loading audio..."
       : running
         ? `Reading · ${pct}%`
         : reading.phase === "done"
@@ -673,9 +679,22 @@ export class Player {
         this.clip = playback;
         if (!this.output) this.pendingNative = playback.done.then(() => {}, () => {});
         let lastTick = -Infinity;
+        let stallWarned = false;
         const tick = () => {
           if (revision !== this.revision || !this.current) return;
-          const position = Math.min(clip.seconds, playback.position());
+          const rawPosition = playback.position();
+          if (!this.output && !stallWarned && rawPosition > clip.seconds + nativeStallWarnAfterSeconds) {
+            stallWarned = true;
+            this.set({
+              ...this.current,
+              phase: "loading",
+              statusText: "Waiting for device audio...",
+              warning: nativeStallWarning,
+            });
+            return;
+          }
+          if (stallWarned) return;
+          const position = Math.min(clip.seconds, rawPosition);
           const at = Math.max(seek, elapsed + position);
           const duration = buffer.finished ? buffer.seconds : Math.max(span, buffer.seconds + 1);
           const fraction = Math.max(this.current.fraction, clamp((batch.start + span * at / duration) / article.seconds));
@@ -695,6 +714,9 @@ export class Player {
           }
         }
         if (revision !== this.revision) return;
+        if (stallWarned && this.current?.warning === nativeStallWarning) {
+          this.set({ ...this.current, warning: undefined });
+        }
         this.clip = undefined;
         this.pendingNative = undefined;
         elapsed += clip.seconds;

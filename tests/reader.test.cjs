@@ -1925,3 +1925,135 @@ test("loading feedback shows stage labels in pills/sidebar and spinners in Contr
   assert.equal(playingNodes.filter((n) => n.type === "ActivityIndicator").length, 0);
   assert.ok(playingNodes.some((n) => n.type === "Icon" && n.props.name === "Pause"));
 });
+
+test("estimateDuration calibrates English pacing near realistic speech without changing CJK or short floors", () => {
+  const { estimateDuration } = require("../.test-build/client/article.js");
+  const paragraph =
+    "Second is a fix commit that isolates the Gemini key override and cleans up Paseo helpers. " +
+    "It touches six files, adding 93 lines and removing 26, and also belongs to pull request B.";
+  const english = Array.from({ length: 30 }, () => paragraph).join("\n");
+  const words = english.split(/\s+/).filter(Boolean).length;
+  const article = prepare(english);
+  const wpm = words / (article.seconds / 60);
+  assert.ok(wpm >= 130 && wpm <= 175, `expected English pacing in 130-175 wpm, got ${wpm.toFixed(1)}`);
+
+  const zh = "一条跑得很快的小狗，绕着池塘走了一个上午，接着沿着河边的小路跑回了家。";
+  const zhChars = (zh.match(/[\u3400-\u9fff]/g) ?? []).length;
+  const zhExpected = zhChars * 0.22;
+  const zhActual = estimateDuration(zh);
+  assert.ok(Math.abs(zhActual - zhExpected) / zhExpected <= 0.1, `expected CJK ${zhExpected}s ±10%, got ${zhActual}s`);
+
+  assert.ok(estimateDuration("Hi") >= 0.5);
+  assert.ok(prepare("Hi").seconds >= 0.5);
+});
+
+test("Python speech worker strips ID3 headers, splits OpenAI TTS on sentences, and retries truncated 200 clips", () => {
+  const { execFileSync } = require("node:child_process");
+  const { worker } = require("../.test-build/server/worker.js");
+  const testCode = worker.split("asyncio.run(main())")[0] + `
+frame = bytes([0xFF, 0xFB, 0x90, 0x00]) + bytes(413)
+mp3_short = frame * 6    # ~0.157s (< 0.4s)
+mp3_valid = frame * 20   # ~0.522s (>= 0.4s)
+id3_payload = b"PRIV\\x00\\x00\\x00\\x10watermark\\x00123456"
+id3_tag = b"ID3\\x04\\x00\\x00\\x00\\x00\\x00" + bytes([len(id3_payload)]) + id3_payload
+id3_mp3 = id3_tag + mp3_valid
+
+stripped = strip_mp3_id3(id3_mp3)
+assert stripped[:2] == b"\\xFF\\xFB", stripped[:8]
+assert abs(mp3_duration_seconds(stripped) - mp3_duration_seconds(id3_mp3)) < 0.001
+
+b2 = (
+    "Second is a fix commit that isolates the Gemini key override and cleans up Paseo helpers. "
+    "It touches six files, adding 93 lines and removing 26, and also belongs to pull request B. "
+    "Third is the commit adding OpenAI-compatible text-to-speech for Cheaper Inference, covering Fish and ElevenLabs. "
+    "It touches eleven files, adding 969 lines and removing 32. "
+    "It belongs to pull request A for text-to-speech, except for four tiny lines that belong to pull request B."
+)
+b2_parts = split_openai_mobile_phrases(b2)
+assert len(b2_parts) <= 3, b2_parts
+assert all(not p.endswith("It touches six files,") for p in b2_parts), b2_parts
+
+runon = (
+    "This single long sentence has no periods at all, covers several clauses separated only by commas, "
+    "mentions a handful of technical details about audio decoding and buffering, "
+    "continues explaining why very long fragments eventually need a fallback clause split, "
+    "and still exceeds two hundred and sixty characters comfortably."
+)
+runon_parts = split_openai_mobile_phrases(runon)
+assert len(runon_parts) >= 2, runon_parts
+
+calls = []
+responses = []
+messages = []
+
+class FakeResp:
+    def __init__(self, status, raw):
+        self.status = status
+        self._raw = raw
+    async def __aenter__(self):
+        return self
+    async def __aexit__(self, *args):
+        return False
+    async def read(self):
+        return self._raw
+
+class FakeSession:
+    closed = False
+    def post(self, url, **kwargs):
+        calls.append((url, kwargs))
+        status, raw = responses.pop(0)
+        return FakeResp(status, raw)
+
+openai_tts_session = FakeSession()
+send_response = lambda payload: messages.append(payload)
+runtime_config.update({
+    "openaiTtsBaseUrl": "https://api.cheaperinference.com/v1",
+    "openaiTtsApiKey": "ci-worker-test-key",
+    "openaiTtsFishModel": "s3-pro",
+    "openaiTtsFishVoice": "",
+})
+
+long_input = "This sentence is definitely over forty characters long for truncation checks."
+responses.append((200, mp3_short))
+responses.append((200, id3_mp3))
+asyncio.run(handle_request({"reqId": 10, "input": {"voice": "fish", "shortClips": False, "text": long_input, "speed": 1, "strict": True}}))
+assert len(calls) == 2, f"expected 1 retry on truncated 200 clip, got {len(calls)}"
+decoded = base64.b64decode(messages[-1]["parts"][0]["base64"])
+assert decoded[:2] == b"\\xFF\\xFB", f"expected stripped MPEG header, got {decoded[:6]!r}"
+assert abs(messages[-1]["parts"][0]["seconds"] - mp3_duration_seconds(mp3_valid)) < 0.001
+`;
+  execFileSync(
+    process.platform === "win32" ? "python.exe" : "python3",
+    ["-I", "-u", "-X", "utf8", "-", "."],
+    { input: testCode, encoding: "utf8" },
+  );
+});
+
+test("Player surfaces native iOS stall feedback and clears warning once audio advances", async t => {
+  t.mock.timers.enable({ apis: ["setInterval", "Date"] });
+  const { host, plays } = fakeHost();
+  const p = new Player(host);
+  t.after(p.close);
+  await p.select({ id: "stall-test", agent: "agent-a", text: "First clip. Second clip." });
+  await next();
+  await next();
+  assert.equal(plays.length, 1);
+  assert.equal(p.snapshot().phase, "playing");
+
+  t.mock.timers.tick(7_000);
+  const stalled = p.snapshot();
+  assert.equal(stalled.phase, "loading");
+  assert.equal(stalled.statusText, "Waiting for device audio...");
+  assert.match(stalled.warning || "", /Device audio stalled/);
+  assert.equal(pillPresentation(stalled, "agent-a").label, "Waiting...");
+  assert.equal(sidebarPresentation(stalled).label, "Waiting for audio...");
+
+  plays[0].resolve();
+  await next();
+  await next();
+  assert.equal(plays.length, 2);
+  assert.equal(p.snapshot().phase, "playing");
+  assert.equal(p.snapshot().warning, undefined);
+  assert.equal(p.snapshot().statusText, undefined);
+  plays[1].resolve();
+});
