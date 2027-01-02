@@ -2057,3 +2057,160 @@ test("Player surfaces native iOS stall feedback and clears warning once audio ad
   assert.equal(p.snapshot().statusText, undefined);
   plays[1].resolve();
 });
+
+test("AudioDiskCache persists clips across instances, validates integrity/TTL/permissions, and evicts LRU entries", () => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const crypto = require("node:crypto");
+  const { AudioDiskCache } = require("../.test-build/server/audio-cache.js");
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ra-audio-cache-"));
+  const cacheDir = path.join(tmpRoot, "audio-cache");
+  try {
+    const hash = (label) => crypto.createHash("sha256").update(label).digest("hex");
+    let now = 1_000_000;
+    const makeClips = (payload) => [{ base64: Buffer.from(payload).toString("base64"), seconds: 1.5, mimeType: "audio/mpeg" }];
+    const k1 = hash("clip-1");
+    const k2 = hash("clip-2");
+    const k3 = hash("clip-3");
+    const kFallback = hash("clip-fallback");
+    const kLarge = hash("clip-large");
+    const kBadJson = hash("clip-bad-json");
+    const kBadSchema = hash("clip-bad-schema");
+    const kExpired = hash("clip-expired");
+
+    const sizeSample = Buffer.byteLength(JSON.stringify(makeClips("audio-a")), "utf8");
+    const cache1 = new AudioDiskCache(cacheDir, {
+      maxEntries: 2,
+      maxBytes: sizeSample * 2 + 12,
+      maxEntryBytes: sizeSample + 20,
+      ttlMs: 10_000,
+      now: () => now,
+    });
+
+    assert.equal(cache1.get("not-a-sha256"), undefined);
+    cache1.set(kFallback, [{ base64: "abcd", seconds: 1, mimeType: "audio/mpeg", fallback: true }]);
+    assert.equal(cache1.get(kFallback), undefined);
+    cache1.set(kLarge, makeClips("x".repeat(200)));
+    assert.equal(cache1.get(kLarge), undefined);
+
+    cache1.set(k1, makeClips("audio-a"));
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(cacheDir).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(path.join(cacheDir, `${k1}.json`)).mode & 0o777, 0o600);
+    }
+
+    now += 100;
+    cache1.set(k2, makeClips("audio-b"));
+
+    // Read k1 so k2 becomes the least recently used entry.
+    now += 100;
+    assert.deepEqual(cache1.get(k1), makeClips("audio-a"));
+
+    // Insert k3 -> evicts k2 (LRU), keeping k1 and k3.
+    now += 100;
+    cache1.set(k3, makeClips("audio-c"));
+    assert.equal(cache1.get(k2), undefined);
+
+    // New instance reads persisted k1 and k3 directly from disk.
+    const cache2 = new AudioDiskCache(cacheDir, { maxEntries: 2, ttlMs: 10_000, now: () => now });
+    assert.deepEqual(cache2.get(k1), makeClips("audio-a"));
+    assert.deepEqual(cache2.get(k3), makeClips("audio-c"));
+
+    // Corrupt JSON and invalid schema files return undefined and are cleaned up.
+    fs.writeFileSync(path.join(cacheDir, `${kBadJson}.json`), "{broken");
+    fs.writeFileSync(path.join(cacheDir, `${kBadSchema}.json`), JSON.stringify([{ base64: "", seconds: -1 }]));
+    assert.equal(cache2.get(kBadJson), undefined);
+    assert.equal(cache2.get(kBadSchema), undefined);
+    assert.equal(fs.existsSync(path.join(cacheDir, `${kBadJson}.json`)), false);
+    assert.equal(fs.existsSync(path.join(cacheDir, `${kBadSchema}.json`)), false);
+
+    // Expired entry returns undefined and is deleted.
+    cache2.set(kExpired, makeClips("audio-e"));
+    now += 20_000;
+    assert.equal(cache2.get(kExpired), undefined);
+    assert.equal(fs.existsSync(path.join(cacheDir, `${kExpired}.json`)), false);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("Speech disk cache shares stream/file hits, scopes keys per voice, normalizes URLs/preferredModel, and bypasses strict", async () => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const { AudioDiskCache } = require("../.test-build/server/audio-cache.js");
+  const { Speech } = require("../.test-build/server/speech.js");
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ra-speech-cache-"));
+  const cacheDir = path.join(tmpRoot, "audio-cache");
+  const modelDir = path.join(tmpRoot, "models");
+  try {
+    const baseCfg = {
+      openaiTtsBaseUrl: "https://api.cheaperinference.com/v1",
+      openaiTtsApiKey: "test-key",
+      openaiTtsFishModel: "s3-pro",
+      openaiTtsFishVoice: "",
+      openaiTtsElevenModel: "eleven-v4-turbo",
+      openaiTtsElevenVoice: "EXAVITQu4vr4xnSDxMaL",
+      geminiApiKey: "gem-1",
+    };
+    const fishReq = {
+      voice: "fish",
+      speed: 1,
+      shortClips: true,
+      docLang: "en",
+      text: "Same exact spoken passage.",
+    };
+    const cachedClips = [{
+      base64: Buffer.from("cached-mp3").toString("base64"),
+      seconds: 2.5,
+      mimeType: "audio/mpeg",
+      provider: "Fish (s3-pro)",
+      model: "s3-pro",
+    }];
+
+    const speech1 = new Speech(modelDir, { cacheDir });
+    speech1.configure(baseCfg);
+    const key = speech1.cacheKey(fishReq);
+    new AudioDiskCache(cacheDir).set(key, cachedClips);
+
+    // preferredModel is ignored by Fish/Eleven/Edge/local, so batch 0 and batch 1+ share a key.
+    assert.equal(speech1.cacheKey({ ...fishReq, preferredModel: "s3-pro" }), key);
+
+    // Trailing slash in base URL normalizes to the same endpoint key.
+    const speechSlash = new Speech(modelDir, { cacheDir });
+    speechSlash.configure({ ...baseCfg, openaiTtsBaseUrl: "https://api.cheaperinference.com/v1/" });
+    assert.equal(speechSlash.cacheKey(fishReq), key);
+
+    // Unrelated voice settings do not invalidate Fish or Edge keys.
+    const avaReq = { voice: "ava", speed: 1, shortClips: false, docLang: "en", text: "Edge text." };
+    const avaKey = speech1.cacheKey(avaReq);
+    speechSlash.configure({ ...baseCfg, openaiTtsElevenVoice: "other-voice", geminiApiKey: "gem-2" });
+    assert.equal(speechSlash.cacheKey(fishReq), key);
+    assert.equal(speechSlash.cacheKey(avaReq), avaKey);
+
+    // Changing Fish's own model or voice changes the cache key.
+    const speechDiffModel = new Speech(modelDir, { cacheDir });
+    speechDiffModel.configure({ ...baseCfg, openaiTtsFishModel: "s2-pro" });
+    assert.notEqual(speechDiffModel.cacheKey(fishReq), key);
+    const speechDiffVoice = new Speech(modelDir, { cacheDir });
+    speechDiffVoice.configure({ ...baseCfg, openaiTtsFishVoice: "custom-voice" });
+    assert.notEqual(speechDiffVoice.cacheKey(fishReq), key);
+
+    // Fresh Speech instance serves both file (speak) and stream (request) hits from disk without spawning Python.
+    const speech2 = new Speech(modelDir, { cacheDir });
+    speech2.configure(baseCfg);
+    assert.deepEqual(await speech2.speak(fishReq), cachedClips);
+    const streamed = speech2.request({ ...fishReq, preferredModel: "s3-pro" }, new AbortController().signal);
+    assert.equal(streamed.finished, true);
+    assert.deepEqual(streamed.clips, cachedClips);
+
+    // strict: true bypasses the disk cache and starts a live request buffer.
+    const strictBuf = speech2.request({ ...fishReq, strict: true });
+    assert.equal(strictBuf.finished, false);
+    speech2.close();
+    assert.ok(strictBuf.error);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

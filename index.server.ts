@@ -163,7 +163,9 @@ export default function contribute(server: PluginServerContext) {
   const home = process.env.PASEO_HOME || join(homedir(), ".paseo");
   const dir = join(home, "read-aloud");
   const file = join(dir, "progress.json");
-  const speech = new Speech(join(home, "models", "local-speech"));
+  const speech = new Speech(join(home, "models", "local-speech"), {
+    cacheDir: join(dir, "audio-cache"),
+  });
   const preprocessor = new Preprocessor(join(dir, "rewrites.json"), {
     helperDir: join(dir, "helper-workdir"),
   });

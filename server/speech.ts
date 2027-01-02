@@ -11,10 +11,12 @@ import {
   DEFAULT_ELEVENLABS_TTS_MODEL,
   DEFAULT_ELEVENLABS_VOICE_ID,
   DEFAULT_FISH_TTS_MODEL,
+  isGoogleVoice,
   SpeechBuffer,
   type AudioParts,
   type speakRpc,
 } from "../shared/reader";
+import { AudioDiskCache, type AudioDiskCacheOptions } from "./audio-cache";
 import { worker } from "./worker";
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
@@ -80,7 +82,12 @@ type Pending = {
   readers: number;
   timer: ReturnType<typeof setTimeout>;
   cacheKey?: string;
+  inflightKey?: string;
 };
+
+export interface SpeechOptions extends AudioDiskCacheOptions {
+  cacheDir?: string;
+}
 
 export interface SpeechConfig {
   googleCloudApiKey: string;
@@ -101,6 +108,7 @@ export class Speech {
   private pending = new Map<number, Pending>();
   private inflight = new Map<string, Pending>();
   private cache = new Map<string, SpeechBuffer>();
+  private readonly diskCache?: AudioDiskCache;
   private nextId = 1;
   private config: SpeechConfig = {
     googleCloudApiKey: "",
@@ -115,9 +123,12 @@ export class Speech {
     openaiTtsCustomModel: "",
     openaiTtsCustomVoice: "",
   };
-  private configVersion = 0;
 
-  constructor(private readonly modelDir: string) {}
+  constructor(private readonly modelDir: string, options: SpeechOptions = {}) {
+    if (options.cacheDir) {
+      this.diskCache = new AudioDiskCache(options.cacheDir, options);
+    }
+  }
 
   /** Update provider keys in-place without exposing secrets in argv or logs. */
   configure(next: Partial<SpeechConfig>) {
@@ -146,8 +157,6 @@ export class Speech {
       return;
     }
     this.config = merged;
-    this.configVersion++;
-    this.cache.clear();
     if (this.child) {
       try {
         this.child.stdin.write(JSON.stringify({ config: this.config }) + "\n");
@@ -167,8 +176,70 @@ export class Speech {
     }
   }
 
-  private cacheKey(input: Request) {
-    return `${this.configVersion}|${input.voice}|${input.speed}|${input.shortClips ? 1 : 0}|${input.docLang ?? ""}|${input.preferredModel ?? ""}|${input.text}`;
+  private normalizedOpenAiEndpoint(): string {
+    const raw = this.config.openaiTtsBaseUrl.trim();
+    if (!raw) return "";
+    try {
+      return validateOpenAiSpeechUrl(raw).endpoint;
+    } catch {
+      return raw;
+    }
+  }
+
+  private rememberMemory(key: string, buffer: SpeechBuffer) {
+    this.cache.delete(key);
+    this.cache.set(key, buffer);
+    if (this.cache.size > 128) this.cache.delete(this.cache.keys().next().value!);
+  }
+
+  cacheKey(input: Request): string {
+    let target: Record<string, string>;
+    if (input.voice === "fish") {
+      target = {
+        baseUrl: this.normalizedOpenAiEndpoint(),
+        model: this.config.openaiTtsFishModel,
+        voiceParam: this.config.openaiTtsFishVoice,
+      };
+    } else if (input.voice === "eleven") {
+      target = {
+        baseUrl: this.normalizedOpenAiEndpoint(),
+        model: this.config.openaiTtsElevenModel,
+        voiceParam: this.config.openaiTtsElevenVoice,
+      };
+    } else if (input.voice === "openai") {
+      target = {
+        baseUrl: this.normalizedOpenAiEndpoint(),
+        model: this.config.openaiTtsCustomModel,
+        voiceParam: this.config.openaiTtsCustomVoice,
+      };
+    } else if (isGoogleVoice(input.voice)) {
+      const route = this.config.googleCloudApiKey.startsWith("AQ.")
+        ? "vertex"
+        : this.config.geminiApiKey
+          ? "gemini"
+          : this.config.googleCloudApiKey
+            ? "cloud"
+            : "none";
+      target = {
+        model: input.preferredModel || this.config.geminiModel,
+        route,
+      };
+    } else {
+      target = {};
+    }
+    return createHash("sha256")
+      .update(
+        JSON.stringify({
+          v: 1,
+          voice: input.voice,
+          speed: input.speed,
+          shortClips: Boolean(input.shortClips),
+          docLang: input.docLang ?? "",
+          text: input.text.trim(),
+          target,
+        }),
+      )
+      .digest("hex");
   }
 
   async speak(input: Request): Promise<AudioParts> {
@@ -179,17 +250,25 @@ export class Speech {
   }
 
   request(input: Request, signal?: AbortSignal) {
-    const key = `${signal ? "stream" : "file"}|${this.cacheKey(input)}`;
+    const contentKey = this.cacheKey(input);
+    const inflightKey = `${signal ? "stream" : "file"}|${contentKey}`;
     if (!input.strict) {
-      const cached = this.cache.get(key);
+      const cached = this.cache.get(contentKey);
       if (cached) {
-        this.cache.delete(key);
-        this.cache.set(key, cached);
+        this.rememberMemory(contentKey, cached);
         return cached;
+      }
+      const diskClips = this.diskCache?.get(contentKey);
+      if (diskClips) {
+        const buffer = new SpeechBuffer();
+        buffer.append(diskClips);
+        buffer.finish();
+        this.rememberMemory(contentKey, buffer);
+        return buffer;
       }
     }
     const job = input.strict ? this.submit(input, !!signal)
-      : this.inflight.get(key) ?? this.submit(input, !!signal, key);
+      : this.inflight.get(inflightKey) ?? this.submit(input, !!signal, contentKey, inflightKey);
     if (signal) {
       job.readers++;
       const release = () => {
@@ -206,7 +285,7 @@ export class Speech {
     return job.buffer;
   }
 
-  private submit(input: Request, stream: boolean, cacheKey?: string) {
+  private submit(input: Request, stream: boolean, cacheKey?: string, inflightKey?: string) {
     if (this.pending.size >= 32) {
       throw new Error("Too many speech requests in flight. Please try again in a moment.");
     }
@@ -215,9 +294,9 @@ export class Speech {
     const timer = setTimeout(() => {
       this.finish(job, new Error("Speech synthesis timed out. Please try again."));
     }, stream ? 15_000 : 28_000);
-    const job: Pending = { id, buffer: new SpeechBuffer(), readers: 0, timer, cacheKey };
+    const job: Pending = { id, buffer: new SpeechBuffer(), readers: 0, timer, cacheKey, inflightKey };
     this.pending.set(id, job);
-    if (cacheKey) this.inflight.set(cacheKey, job);
+    if (inflightKey) this.inflight.set(inflightKey, job);
     child.stdin.write(JSON.stringify({ reqId: id, input, stream }) + "\n");
     return job;
   }
@@ -225,16 +304,16 @@ export class Speech {
   private finish(job: Pending, error?: Error) {
     if (!this.pending.delete(job.id)) return;
     clearTimeout(job.timer);
-    const { buffer, cacheKey } = job;
+    const { buffer, cacheKey, inflightKey } = job;
     buffer.finish(error);
     if (error && this.child?.stdin.writable) {
       this.child.stdin.write(JSON.stringify({ cancel: job.id }) + "\n");
     }
+    if (inflightKey) this.inflight.delete(inflightKey);
     if (!cacheKey) return;
-    this.inflight.delete(cacheKey);
     if (!buffer.error && !buffer.clips.some(c => c.fallback)) {
-      this.cache.set(cacheKey, buffer);
-      if (this.cache.size > 128) this.cache.delete(this.cache.keys().next().value!);
+      this.rememberMemory(cacheKey, buffer);
+      this.diskCache?.set(cacheKey, buffer.clips);
     }
   }
 
