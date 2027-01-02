@@ -1761,6 +1761,20 @@ openai_tts_session = TimeoutSession()
 messages.clear()
 asyncio.run(handle_request({"reqId": 6, "input": {"voice": "fish", "shortClips": False, "text": "Slow.", "speed": 1, "strict": True}}))
 assert messages[-1]["error"] == "Request timed out.", messages[-1]
+
+# Custom model error avoids duplicating "TTS TTS" and gives specific non-strict fallback text.
+runtime_config["openaiTtsCustomModel"] = ""
+messages.clear()
+asyncio.run(handle_request({"reqId": 7, "input": {"voice": "openai", "shortClips": False, "text": "No model.", "speed": 1, "strict": False}}))
+assert "set a custom openai-compatible tts model" in messages[-1]["parts"][0]["fallbackReason"].lower(), messages[-1]
+
+runtime_config["openaiTtsCustomModel"] = "bad-model"
+responses.append((404, json.dumps({"error": {"message": "Not found"}}).encode()))
+openai_tts_session = FakeSession()
+messages.clear()
+asyncio.run(handle_request({"reqId": 8, "input": {"voice": "openai", "shortClips": False, "text": "Bad.", "speed": 1, "strict": True}}))
+assert messages[-1]["error"].startswith("OpenAI TTS HTTP 404 (bad-model):"), messages[-1]
+assert "TTS TTS" not in messages[-1]["error"], messages[-1]
 `;
   execFileSync(
     process.platform === "win32" ? "python.exe" : "python3",

@@ -534,7 +534,8 @@ async def _openai_tts_one_clip(text: str, voice_id: str, speed: float) -> dict:
                 detail = err_val[:240]
         except Exception:
             pass
-        err = RuntimeError(f"{tag} TTS HTTP {status} ({model}): {detail}" if detail else f"{tag} TTS HTTP {status} ({model})")
+        label = tag if "TTS" in tag else f"{tag} TTS"
+        err = RuntimeError(f"{label} HTTP {status} ({model}): {detail}" if detail else f"{label} HTTP {status} ({model})")
         err.http_status = status  # type: ignore[attr-defined]
         raise err
 
@@ -1159,7 +1160,9 @@ async def handle_request(envelope: dict):
                     raise
                 err_msg = str(exc)
                 status = getattr(exc, "http_status", None)
-                if "not configured" in err_msg.lower() or "api key is required" in err_msg.lower():
+                if "model is not configured" in err_msg.lower():
+                    reason = "Set a custom OpenAI-compatible TTS model in Settings → Plugins → Read Aloud (using Edge fallback)."
+                elif "not configured" in err_msg.lower() or "api key is required" in err_msg.lower():
                     reason = "Configure an OpenAI-compatible TTS endpoint and key in Settings → Plugins → Read Aloud (using Edge fallback)."
                 elif status in (402, 429) or re.search(r"quota|billing|insufficient|credit|balance", err_msg, re.I):
                     reason = "OpenAI-compatible TTS quota or billing limit reached — using Edge fallback."
