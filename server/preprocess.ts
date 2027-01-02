@@ -1,6 +1,6 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -385,6 +385,7 @@ export class Preprocessor {
   private cache = new Map<string, CacheEntry>();
   private inflight = new Map<string, Promise<PreprocessResult>>();
   private loaded = false;
+  private cacheGeneration = 0;
 
   constructor(
     private readonly cacheFile: string,
@@ -486,6 +487,47 @@ export class Preprocessor {
     }
   }
 
+  cacheStats(): { entries: number; bytes: number } {
+    if (!existsSync(this.cacheFile)) return { entries: 0, bytes: 0 };
+    try {
+      const stat = statSync(this.cacheFile);
+      if (!stat.isFile()) return { entries: 0, bytes: 0 };
+      const raw: unknown = JSON.parse(readFileSync(this.cacheFile, "utf8"));
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        return { entries: 0, bytes: stat.size };
+      }
+      let entries = 0;
+      for (const v of Object.values(raw)) {
+        if (!v || typeof v !== "object") continue;
+        const entry = v as Record<string, unknown>;
+        if (
+          typeof entry.text === "string" &&
+          typeof entry.provider === "string" &&
+          typeof entry.model === "string"
+        ) {
+          entries++;
+        }
+      }
+      return { entries, bytes: stat.size };
+    } catch {
+      return { entries: 0, bytes: 0 };
+    }
+  }
+
+  clearCache(): { entries: number; bytes: number } {
+    this.cacheGeneration++;
+    this.cache.clear();
+    this.loaded = true;
+    for (const target of [this.cacheFile, `${this.cacheFile}.tmp`]) {
+      try {
+        unlinkSync(target);
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+    return this.cacheStats();
+  }
+
   private saveCache() {
     try {
       mkdirSync(dirname(this.cacheFile), { recursive: true });
@@ -556,6 +598,7 @@ export class Preprocessor {
       if (existing) return existing;
     }
 
+    const generation = this.cacheGeneration;
     const run = async (): Promise<PreprocessResult> => {
       const started = Date.now();
       const deps: PreprocessDeps = {
@@ -573,7 +616,11 @@ export class Preprocessor {
               ? await rewriteWithGemini(input.text, config, deps)
               : await rewriteWithPaseoProvider(input.text, config, deps);
         const durationMs = Math.max(0, Date.now() - started);
-        if (!input.test && Buffer.byteLength(result.text, "utf8") <= MAX_CACHE_TEXT_BYTES) {
+        if (
+          !input.test &&
+          generation === this.cacheGeneration &&
+          Buffer.byteLength(result.text, "utf8") <= MAX_CACHE_TEXT_BYTES
+        ) {
           this.loadCache();
           this.cache.delete(key);
           this.cache.set(key, {

@@ -247,6 +247,30 @@ export const preprocessStatusRpc = defineRpc({
 });
 export type PreprocessStatus = z.infer<typeof preprocessStatusRpc.output>;
 
+const cacheBucketStats = z.object({
+  entries: z.number().int().nonnegative(),
+  bytes: z.number().int().nonnegative(),
+});
+const cacheStatusSchema = z.object({
+  rewrites: cacheBucketStats,
+  audio: cacheBucketStats,
+});
+
+export const cacheStatusRpc = defineRpc({
+  name: "reader.cache-status",
+  input: z.object({}),
+  output: cacheStatusSchema,
+});
+export type CacheStatus = z.infer<typeof cacheStatusRpc.output>;
+
+export const clearCacheRpc = defineRpc({
+  name: "reader.cache-clear",
+  input: z.object({
+    target: z.enum(["all", "rewrites", "audio"]).default("all"),
+  }),
+  output: cacheStatusSchema,
+});
+
 export const paseoProvidersRpc = defineRpc({
   name: "reader.paseo-providers",
   input: z.object({}),

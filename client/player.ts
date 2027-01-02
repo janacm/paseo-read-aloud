@@ -227,6 +227,10 @@ export class Player {
     this.preprocessStatus = status;
     for (const notify of this.listeners) notify();
   };
+  clearCache = () => {
+    this.cache.clear();
+    this.prewarmed.clear();
+  };
   canPreprocess = () => this.preprocessStatus.configured;
   private shouldAutoPreprocess(text: string): boolean {
     if (!this.preprocessStatus.configured) return false;

@@ -83,6 +83,7 @@ type Pending = {
   timer: ReturnType<typeof setTimeout>;
   cacheKey?: string;
   inflightKey?: string;
+  cacheGeneration: number;
 };
 
 export interface SpeechOptions extends AudioDiskCacheOptions {
@@ -109,6 +110,7 @@ export class Speech {
   private inflight = new Map<string, Pending>();
   private cache = new Map<string, SpeechBuffer>();
   private readonly diskCache?: AudioDiskCache;
+  private cacheGeneration = 0;
   private nextId = 1;
   private config: SpeechConfig = {
     googleCloudApiKey: "",
@@ -190,6 +192,16 @@ export class Speech {
     this.cache.delete(key);
     this.cache.set(key, buffer);
     if (this.cache.size > 128) this.cache.delete(this.cache.keys().next().value!);
+  }
+
+  cacheStats(): { entries: number; bytes: number } {
+    return this.diskCache?.stats() ?? { entries: 0, bytes: 0 };
+  }
+
+  clearCache(): { entries: number; bytes: number } {
+    this.cacheGeneration++;
+    this.cache.clear();
+    return this.diskCache?.clear() ?? { entries: 0, bytes: 0 };
   }
 
   cacheKey(input: Request): string {
@@ -294,7 +306,15 @@ export class Speech {
     const timer = setTimeout(() => {
       this.finish(job, new Error("Speech synthesis timed out. Please try again."));
     }, stream ? 15_000 : 28_000);
-    const job: Pending = { id, buffer: new SpeechBuffer(), readers: 0, timer, cacheKey, inflightKey };
+    const job: Pending = {
+      id,
+      buffer: new SpeechBuffer(),
+      readers: 0,
+      timer,
+      cacheKey,
+      inflightKey,
+      cacheGeneration: this.cacheGeneration,
+    };
     this.pending.set(id, job);
     if (inflightKey) this.inflight.set(inflightKey, job);
     child.stdin.write(JSON.stringify({ reqId: id, input, stream }) + "\n");
@@ -311,7 +331,11 @@ export class Speech {
     }
     if (inflightKey) this.inflight.delete(inflightKey);
     if (!cacheKey) return;
-    if (!buffer.error && !buffer.clips.some(c => c.fallback)) {
+    if (
+      job.cacheGeneration === this.cacheGeneration &&
+      !buffer.error &&
+      !buffer.clips.some(c => c.fallback)
+    ) {
       this.rememberMemory(cacheKey, buffer);
       this.diskCache?.set(cacheKey, buffer.clips);
     }

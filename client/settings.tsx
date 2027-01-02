@@ -18,6 +18,8 @@ import { useQuery } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Text, View } from "react-native";
 import {
+  cacheStatusRpc,
+  clearCacheRpc,
   DEFAULT_ELEVENLABS_TTS_MODEL,
   DEFAULT_ELEVENLABS_VOICE_ID,
   DEFAULT_FISH_TTS_MODEL,
@@ -29,6 +31,7 @@ import {
   progressRpc,
   speakRpc,
   voiceSettings,
+  type CacheStatus,
   type GeminiTtsModel,
   type PreprocessMode,
   type PreprocessProvider,
@@ -115,21 +118,37 @@ const preprocessProviderOptions = [
   { label: "Paseo Provider (no API key)", value: "paseo" },
 ] as const satisfies ReadonlyArray<{ label: string; value: PreprocessProvider }>;
 
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function formatCacheBucket(bucket: { entries: number; bytes: number }): string {
+  const label = bucket.entries === 1 ? "1 entry" : `${bucket.entries} entries`;
+  return `${label} · ${formatBytes(bucket.bytes)}`;
+}
+
 function VoiceSettingsForm({
   settings,
   theme,
   playAudio,
   onSettingsSaved,
+  onCacheCleared,
 }: {
   settings: VoiceSettingsState;
   theme: PluginSurfaceProps["theme"];
   playAudio?: (clip: { base64: string; mimeType: string }) => Promise<void>;
   onSettingsSaved?: () => void;
+  onCacheCleared?: () => void;
 }) {
   const speak = useRpc(speakRpc);
   const saveProgress = useRpc(progressRpc);
   const testPreprocess = useRpc(preprocessRpc);
   const fetchPaseoProviders = useRpc(paseoProvidersRpc);
+  const fetchCacheStatus = useRpc(cacheStatusRpc);
+  const clearCache = useRpc(clearCacheRpc);
   const toast = useToast();
 
   const [googleCloudApiKey, setGoogleCloudApiKey] = useState(settings.values.googleCloudApiKey);
@@ -197,6 +216,9 @@ function VoiceSettingsForm({
     header: string;
     preview?: string;
   } | null>(null);
+  const [clearingCache, setClearingCache] = useState(false);
+  const [cacheOverride, setCacheOverride] = useState<CacheStatus | null>(null);
+  const [cacheError, setCacheError] = useState<string | null>(null);
 
   useEffect(() => {
     setGoogleCloudApiKey(settings.values.googleCloudApiKey);
@@ -236,6 +258,35 @@ function VoiceSettingsForm({
     staleTime: 60_000,
     retry: false,
   });
+
+  const cacheQuery = useQuery({
+    queryKey: ["read-aloud", "cache-status"],
+    queryFn: () => fetchCacheStatus({}),
+    staleTime: 0,
+    refetchOnMount: "always",
+    retry: false,
+  });
+  const cacheData = cacheOverride ?? cacheQuery.data;
+
+  const handleClearCache = useCallback(async () => {
+    if (clearingCache) return;
+    setClearingCache(true);
+    setCacheError(null);
+    try {
+      const next = await clearCache({ target: "all" });
+      onCacheCleared?.();
+      setCacheOverride(next);
+      toast.show("Read Aloud cache cleared.");
+      void cacheQuery.refetch().then(
+        () => setCacheOverride(null),
+        () => {},
+      );
+    } catch (err) {
+      setCacheError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setClearingCache(false);
+    }
+  }, [clearingCache, clearCache, onCacheCleared, toast, cacheQuery]);
 
   const buildNextValues = useCallback(
     () => ({
@@ -961,6 +1012,70 @@ function VoiceSettingsForm({
           </View>
         ) : null}
       </SettingsSection>
+
+      <SettingsSection title="Cache">
+        <SettingsCard>
+          <SettingsRow
+            label="Rewrite cache"
+            hint="Cached LLM speech rewrites (rewrites.json, up to 120 entries)."
+          >
+            <Text style={mutedStyle}>
+              {cacheData
+                ? formatCacheBucket(cacheData.rewrites)
+                : cacheQuery.error
+                  ? "Unavailable"
+                  : "Loading..."}
+            </Text>
+          </SettingsRow>
+          <SettingsRow
+            label="Audio cache"
+            hint="Cached synthesized clips (audio-cache, up to 500 entries / 100 MB, 14-day TTL)."
+          >
+            <Text style={mutedStyle}>
+              {cacheData
+                ? formatCacheBucket(cacheData.audio)
+                : cacheQuery.error
+                  ? "Unavailable"
+                  : "Loading..."}
+            </Text>
+          </SettingsRow>
+          <SettingsRow label="Total disk usage">
+            <Text style={bodyStyle}>
+              {cacheData
+                ? formatCacheBucket({
+                    entries: cacheData.rewrites.entries + cacheData.audio.entries,
+                    bytes: cacheData.rewrites.bytes + cacheData.audio.bytes,
+                  })
+                : cacheQuery.error
+                  ? "Unavailable"
+                  : "Loading..."}
+            </Text>
+          </SettingsRow>
+          <SettingsAction
+            label="Clear cached rewrites and audio"
+            hint="Removes cached LLM rewrites and synthesized audio clips from disk and memory. Saved playback progress is kept."
+            actionLabel={clearingCache ? "Clearing..." : "Clear Cache"}
+            disabled={
+              clearingCache ||
+              (cacheData != null &&
+                cacheData.rewrites.entries === 0 &&
+                cacheData.rewrites.bytes === 0 &&
+                cacheData.audio.entries === 0 &&
+                cacheData.audio.bytes === 0)
+            }
+            onPress={() => void handleClearCache()}
+          />
+        </SettingsCard>
+
+        {cacheError || cacheQuery.error ? (
+          <Text accessibilityRole="alert" style={errStyle}>
+            {cacheError ||
+              (cacheQuery.error instanceof Error
+                ? cacheQuery.error.message
+                : String(cacheQuery.error))}
+          </Text>
+        ) : null}
+      </SettingsSection>
     </View>
   );
 }
@@ -968,6 +1083,7 @@ function VoiceSettingsForm({
 export function createVoiceSettingsScreen(
   playAudio?: (clip: { base64: string; mimeType: string }) => Promise<void>,
   onSettingsSaved?: () => void,
+  onCacheCleared?: () => void,
 ) {
   return function VoiceSettingsScreen({ theme }: PluginSurfaceProps) {
     const settings = useSettings(voiceSettings);
@@ -997,6 +1113,7 @@ export function createVoiceSettingsScreen(
         theme={theme}
         playAudio={playAudio}
         onSettingsSaved={onSettingsSaved}
+        onCacheCleared={onCacheCleared}
       />
     );
   };

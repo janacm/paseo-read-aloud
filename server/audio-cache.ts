@@ -74,16 +74,18 @@ export class AudioDiskCache {
     }
   }
 
-  private ensureIndexed(now: number) {
-    if (this.indexed) return;
+  private scan(now: number): { entries: number; bytes: number } {
     this.indexed = true;
     this.index.clear();
     this.totalBytes = 0;
+    if (!existsSync(this.dir)) {
+      return { entries: 0, bytes: 0 };
+    }
     let names: string[];
     try {
       names = readdirSync(this.dir);
     } catch {
-      return;
+      return { entries: 0, bytes: 0 };
     }
     for (const name of names) {
       const fullPath = join(this.dir, name);
@@ -111,6 +113,37 @@ export class AudioDiskCache {
         // Ignore files disappearing during scan.
       }
     }
+    return { entries: this.index.size, bytes: this.totalBytes };
+  }
+
+  private ensureIndexed(now: number) {
+    if (!this.indexed) this.scan(now);
+  }
+
+  stats(): { entries: number; bytes: number } {
+    return this.scan(this.now());
+  }
+
+  clear(): { entries: number; bytes: number } {
+    if (existsSync(this.dir)) {
+      try {
+        for (const name of readdirSync(this.dir)) {
+          if (CACHE_FILE_RE.test(name) || name.endsWith(".tmp")) {
+            try {
+              unlinkSync(join(this.dir, name));
+            } catch {
+              // Best-effort cleanup.
+            }
+          }
+        }
+      } catch {
+        // Ignore directory read errors during clear.
+      }
+    }
+    this.index.clear();
+    this.totalBytes = 0;
+    this.indexed = true;
+    return this.stats();
   }
 
   private evictIfNeeded(now: number, protectedKey?: string) {

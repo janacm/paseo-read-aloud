@@ -7,6 +7,8 @@ import { Preprocessor } from "./server/preprocess";
 import { Speech, validateOpenAiSpeechUrl } from "./server/speech";
 import {
   bookmark,
+  cacheStatusRpc,
+  clearCacheRpc,
   DEFAULT_ELEVENLABS_TTS_MODEL,
   DEFAULT_ELEVENLABS_VOICE_ID,
   DEFAULT_FISH_TTS_MODEL,
@@ -236,6 +238,20 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(preprocessRpc, (input, { paseo }) => preprocessor.preprocess(input, { paseo }));
   server.handle(preprocessStatusRpc, () => preprocessor.status());
+  server.handle(cacheStatusRpc, () => ({
+    rewrites: preprocessor.cacheStats(),
+    audio: speech.cacheStats(),
+  }));
+  server.handle(clearCacheRpc, ({ target }) => ({
+    rewrites:
+      target === "all" || target === "rewrites"
+        ? preprocessor.clearCache()
+        : preprocessor.cacheStats(),
+    audio:
+      target === "all" || target === "audio"
+        ? speech.clearCache()
+        : speech.cacheStats(),
+  }));
   server.handle(paseoProvidersRpc, (_input, { paseo }) => listAvailablePaseoProviders(paseo));
   server.handle(progressRpc, ({ id, save }) => {
     const key = createHash("sha256").update(id).digest("hex");

@@ -370,7 +370,7 @@ export default function contribute(client: PluginClientContext) {
         id: "voices",
         title: "Read Aloud",
         icon: "Volume2",
-        Component: createVoiceSettingsScreen(client.playAudio, refreshPreprocessStatus),
+        Component: createVoiceSettingsScreen(client.playAudio, refreshPreprocessStatus, () => player.clearCache()),
       }),
     );
   }

@@ -2214,3 +2214,268 @@ test("Speech disk cache shares stream/file hits, scopes keys per voice, normaliz
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("AudioDiskCache stats/clear and Speech cacheStats/clearCache report live disk usage and wipe entries", () => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const crypto = require("node:crypto");
+  const { AudioDiskCache } = require("../.test-build/server/audio-cache.js");
+  const { Speech } = require("../.test-build/server/speech.js");
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ra-audio-clear-"));
+  const cacheDir = path.join(tmpRoot, "audio-cache");
+  const modelDir = path.join(tmpRoot, "models");
+  try {
+    let now = 2_000_000;
+    const hash = (s) => crypto.createHash("sha256").update(s).digest("hex");
+    const makeClips = (label) => [{ base64: Buffer.from(label).toString("base64"), seconds: 1.2, mimeType: "audio/mpeg" }];
+    const writer = new AudioDiskCache(cacheDir, { ttlMs: 10_000, now: () => now });
+    writer.set(hash("a"), makeClips("clip-a"));
+    writer.set(hash("b"), makeClips("clip-b"));
+    const expiredKey = hash("expired");
+    writer.set(expiredKey, makeClips("clip-expired"));
+    const expiredPath = path.join(cacheDir, `${expiredKey}.json`);
+    const oldTime = new Date(now - 20_000);
+    fs.utimesSync(expiredPath, oldTime, oldTime);
+    fs.writeFileSync(path.join(cacheDir, "stray.tmp"), "partial");
+
+    const reader = new AudioDiskCache(cacheDir, { ttlMs: 10_000, now: () => now });
+    const stats = reader.stats();
+    const expectedBytes =
+      fs.statSync(path.join(cacheDir, `${hash("a")}.json`)).size +
+      fs.statSync(path.join(cacheDir, `${hash("b")}.json`)).size;
+    assert.deepEqual(stats, { entries: 2, bytes: expectedBytes });
+    assert.equal(fs.existsSync(expiredPath), false);
+    assert.equal(fs.existsSync(path.join(cacheDir, "stray.tmp")), false);
+
+    const speech = new Speech(modelDir, { cacheDir, ttlMs: 10_000, now: () => now });
+    assert.deepEqual(speech.cacheStats(), { entries: 2, bytes: expectedBytes });
+    assert.deepEqual(speech.clearCache(), { entries: 0, bytes: 0 });
+    assert.deepEqual(speech.cacheStats(), { entries: 0, bytes: 0 });
+    assert.equal(reader.stats().entries, 0);
+
+    const req = { voice: "ava", speed: 1, shortClips: false, docLang: "en", text: "After clear." };
+    const buf = speech.request(req);
+    assert.equal(buf.finished, false);
+    speech.close();
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("Preprocessor cacheStats/clearCache tracks rewrites.json and forces fresh rewrite after clear", async () => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const { Preprocessor } = require("../.test-build/server/preprocess.js");
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ra-preprocess-clear-"));
+  const cacheFile = path.join(tmpRoot, "rewrites.json");
+  try {
+    let calls = 0;
+    const pp = new Preprocessor(cacheFile, {
+      fetch: async () => {
+        calls++;
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: `Rewrite ${calls}.` } }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    });
+    pp.configure({
+      mode: "always",
+      provider: "openai",
+      baseUrl: "http://127.0.0.1:8080/v1",
+      apiKey: "",
+      model: "demo-model",
+      disableThinking: false,
+    });
+    assert.deepEqual(pp.cacheStats(), { entries: 0, bytes: 0 });
+
+    const first = await pp.preprocess({ id: "m1", text: "Original text." });
+    assert.equal(first.rewritten, true);
+    assert.equal(calls, 1);
+    const afterOne = pp.cacheStats();
+    assert.equal(afterOne.entries, 1);
+    assert.equal(afterOne.bytes, fs.statSync(cacheFile).size);
+    assert.ok(afterOne.bytes > 0);
+
+    const cleared = pp.clearCache();
+    assert.deepEqual(cleared, { entries: 0, bytes: 0 });
+    assert.equal(fs.existsSync(cacheFile), false);
+
+    const second = await pp.preprocess({ id: "m1", text: "Original text." });
+    assert.equal(second.cached, false);
+    assert.equal(calls, 2);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("Player.clearCache clears cached client audio so next select calls speakRpc again", async t => {
+  const { host, plays } = fakeHost();
+  let speakCalls = 0;
+  const origRpc = host.rpc;
+  host.rpc = (contract, input) => {
+    if (contract === progressRpc) return origRpc(contract, input);
+    speakCalls++;
+    return Promise.resolve([{ base64: `clip-${speakCalls}`, seconds: 1, mimeType: "audio/mpeg" }]);
+  };
+  const p = new Player(host);
+  t.after(p.close);
+  const reply = { id: "cache-clear-1", agent: "one", text: "Short sentence." };
+
+  await p.select(reply);
+  await next();
+  assert.equal(speakCalls, 1);
+  plays[0].resolve();
+  await next();
+
+  await p.select(reply);
+  await next();
+  assert.equal(speakCalls, 1, "repeat select reuses client memory cache");
+  plays[1].resolve();
+  await next();
+
+  p.clearCache();
+  await p.select(reply);
+  await next();
+  assert.equal(speakCalls, 2, "clearCache forces fresh speakRpc request");
+  plays[2].resolve();
+});
+
+test("Settings Cache UI formats disk usage, renders both buckets, and triggers clearCacheRpc", async () => {
+  const { cacheStatusRpc, clearCacheRpc, voiceSettings } = require("../.test-build/shared/reader.js");
+  const Module = require("node:module");
+  const load = Module._load;
+  const react = require("react");
+  const settingsPath = require.resolve("../.test-build/client/settings.js");
+  const cacheStatus = {
+    rewrites: { entries: 2, bytes: 2048 },
+    audio: { entries: 5, bytes: 1048576 },
+  };
+  const clearCalls = [];
+  const toasts = [];
+  let clearedCount = 0;
+  const nodes = [];
+
+  function mount(el) {
+    if (Array.isArray(el)) return el.forEach(mount);
+    if (!el?.props) return;
+    if (typeof el.type === "function") return mount(el.type(el.props));
+    nodes.push(el);
+    mount(el.props.children);
+  }
+
+  Module._load = (request, ...args) => {
+    if (request === "react") {
+      return {
+        ...react,
+        useCallback: (fn) => fn,
+        useEffect: () => {},
+        useMemo: (fn) => fn(),
+        useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+      };
+    }
+    if (request === "react-native") {
+      return { View: "View", Text: "Text", Platform: { OS: "ios" } };
+    }
+    if (request === "@tanstack/react-query") {
+      return {
+        useQuery: ({ queryKey }) =>
+          queryKey[1] === "cache-status"
+            ? {
+                data: cacheStatus,
+                isLoading: false,
+                error: null,
+                refetch: async () => ({ data: { rewrites: { entries: 0, bytes: 0 }, audio: { entries: 0, bytes: 0 } } }),
+              }
+            : { data: undefined, isLoading: false, error: null },
+      };
+    }
+    if (request === "@getpaseo/plugin/client") {
+      return {
+        useSettings: () => ({
+          status: "ready",
+          revision: 1,
+          saving: false,
+          saveError: null,
+          save: async () => true,
+          reload: () => {},
+          reset: () => {},
+          values: voiceSettings.schema.parse({}),
+        }),
+        useRpc: (contract) => {
+          if (contract === cacheStatusRpc) return async () => cacheStatus;
+          if (contract === clearCacheRpc) {
+            return async (input) => {
+              clearCalls.push(input);
+              return { rewrites: { entries: 0, bytes: 0 }, audio: { entries: 0, bytes: 0 } };
+            };
+          }
+          return async () => ({});
+        },
+      };
+    }
+    if (request === "@getpaseo/plugin/client/ui") {
+      return {
+        SettingsAction: "SettingsAction",
+        SettingsCard: "SettingsCard",
+        SettingsInput: "SettingsInput",
+        SettingsRow: "SettingsRow",
+        SettingsSection: "SettingsSection",
+        SettingsSelect: "SettingsSelect",
+        SettingsSwitch: "SettingsSwitch",
+        useToast: () => ({ show: (msg) => toasts.push(msg), error: () => {} }),
+      };
+    }
+    return load.call(this, request, ...args);
+  };
+
+  try {
+    delete require.cache[settingsPath];
+    const { createVoiceSettingsScreen, formatBytes, formatCacheBucket } = require(settingsPath);
+    assert.equal(formatBytes(0), "0 B");
+    assert.equal(formatBytes(512), "512 B");
+    assert.equal(formatBytes(1536), "1.5 KB");
+    assert.equal(formatBytes(2.5 * 1024 * 1024), "2.5 MB");
+    assert.equal(formatCacheBucket({ entries: 0, bytes: 0 }), "0 entries · 0 B");
+    assert.equal(formatCacheBucket({ entries: 1, bytes: 1024 }), "1 entry · 1.0 KB");
+    assert.equal(formatCacheBucket({ entries: 3, bytes: 2 * 1024 * 1024 }), "3 entries · 2.0 MB");
+
+    const Screen = createVoiceSettingsScreen(undefined, undefined, () => { clearedCount++; });
+    mount(Screen({
+      theme: {
+        colors: {
+          foreground: "#fff",
+          foregroundMuted: "#999",
+          accent: "#0f0",
+          statusDanger: "#f00",
+          border: "#333",
+          surface1: "#111",
+        },
+        fontSize: { sm: 13 },
+      },
+    }));
+
+    const cacheSection = nodes.find((n) => n.type === "SettingsSection" && n.props.title === "Cache");
+    assert.ok(cacheSection, "expected Cache SettingsSection");
+    const texts = nodes.filter((n) => n.type === "Text").map((n) => String(n.props.children));
+    assert.ok(texts.includes("2 entries · 2.0 KB"), `missing rewrite bucket text: ${texts.join(" | ")}`);
+    assert.ok(texts.includes("5 entries · 1.0 MB"), `missing audio bucket text: ${texts.join(" | ")}`);
+    assert.ok(texts.includes("7 entries · 1.0 MB"), `missing total disk usage text: ${texts.join(" | ")}`);
+
+    const clearAction = nodes.find((n) => n.type === "SettingsAction" && n.props.actionLabel === "Clear Cache");
+    assert.ok(clearAction, "expected Clear Cache action");
+    assert.equal(clearAction.props.disabled, false);
+
+    clearAction.props.onPress();
+    await next();
+    await next();
+    assert.deepEqual(clearCalls, [{ target: "all" }]);
+    assert.equal(clearedCount, 1);
+    assert.deepEqual(toasts, ["Read Aloud cache cleared."]);
+  } finally {
+    Module._load = load;
+    delete require.cache[settingsPath];
+  }
+});
